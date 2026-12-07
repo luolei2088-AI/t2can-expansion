@@ -1,5 +1,6 @@
 #pragma once
 #include "text_format_arduino.h"
+#include "ble_hid_remote_pure.h"
 
 // S3XY BUTTON BLE / REGISTRY / AUTO-RECONNECT
 // Kept in the same translation unit to preserve proven runtime behavior.
@@ -28,6 +29,14 @@
 static const char *S3XY_SERVICE_UUID = "00003d46-87d2-479e-7e45-8551415a6de1";
 static const char *S3XY_NOTIFY_UUID  = "00003d50-87d2-479e-7e45-8551415a6de1";
 static const char *S3XY_ID_UUID      = "00003d49-87d2-479e-7e45-8551415a6de1";
+
+static constexpr uint16_t BLE_HID_SERVICE_UUID16 = 0x1812;
+static constexpr uint16_t BLE_HID_REPORT_CHAR_UUID16 = 0x2A4D;
+static constexpr uint16_t BLE_HID_REPORT_REF_DESC_UUID16 = 0x2908;
+static constexpr uint16_t BLE_HID_BOOT_INPUT_CHAR_UUID16 = 0x2A22;
+
+static constexpr uint8_t S3XY_PROTO_BUTTON = 0;
+static constexpr uint8_t S3XY_PROTO_HID_REMOTE = 1;
 
 static constexpr uint8_t  S3XY_MAX_DEVICES = 3;
 static constexpr uint8_t  S3XY_DISCOVERY_MAX = 8;
@@ -160,6 +169,8 @@ struct S3xyDeviceSlot {
   char name[28];
   volatile uint8_t addressType;
   volatile bool addressTypeKnown;
+  volatile uint8_t protocol;
+  volatile uint8_t hidKeyMask;
   volatile uint8_t singleAction;
   volatile uint8_t doubleAction;
   volatile uint8_t longAction;
@@ -207,7 +218,7 @@ struct S3xyDeviceSlot {
 
 struct S3xyDiscoveredDevice {
   char address[24];
-  char name[20];
+  char name[36];
   int16_t rssi;
   bool registered;
 };
@@ -724,7 +735,7 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
   char addr[24], name[28], idHex[64];
   uint8_t peerId[S3XY_PEER_ID_MAX] = {};
   uint8_t peerIdLen = 0;
-  uint8_t addressType, singleAction, doubleAction, longAction;
+  uint8_t addressType, protocol, singleAction, doubleAction, longAction;
   bool addressTypeKnown, autoConnect;
   portENTER_CRITICAL(&s3xyMux);
   used = s3xyDevices[slot].used;
@@ -736,6 +747,7 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
   if (peerIdLen) memcpy(peerId, s3xyDevices[slot].peerId, peerIdLen);
   addressType = s3xyDevices[slot].addressType;
   addressTypeKnown = s3xyDevices[slot].addressTypeKnown;
+  protocol = s3xyDevices[slot].protocol;
   singleAction = s3xyDevices[slot].singleAction;
   doubleAction = s3xyDevices[slot].doubleAction;
   longAction = s3xyDevices[slot].longAction;
@@ -752,7 +764,7 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
   }
   String sa = "a" + String(slot), sn = "n" + String(slot), si = "i" + String(slot);
   String sb = "b" + String(slot);  // Raw stable 3D49 bytes
-  String st = "t" + String(slot), sv = "v" + String(slot);
+  String st = "t" + String(slot), sv = "v" + String(slot), sp = "p" + String(slot);
   String ss = "s" + String(slot), sd = "d" + String(slot), sl = "l" + String(slot);
   String sc = "c" + String(slot);
   if (used && addr[0]) {
@@ -767,13 +779,14 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
     }
     p.putUChar(st.c_str(), addressType);
     p.putBool(sv.c_str(), addressTypeKnown);
+    p.putUChar(sp.c_str(), protocol);
     p.putUChar(ss.c_str(), singleAction);
     p.putUChar(sd.c_str(), doubleAction);
     p.putUChar(sl.c_str(), longAction);
     p.putBool(sc.c_str(), autoConnect);
   } else {
     p.remove(sa.c_str()); p.remove(sn.c_str()); p.remove(si.c_str()); p.remove(sb.c_str());
-    p.remove(st.c_str()); p.remove(sv.c_str());
+    p.remove(st.c_str()); p.remove(sv.c_str()); p.remove(sp.c_str());
     p.remove(ss.c_str()); p.remove(sd.c_str()); p.remove(sl.c_str()); p.remove(sc.c_str());
   }
   p.end();
@@ -884,6 +897,8 @@ static void s3xyRegistryClearSlotRuntime(uint8_t slot, bool keepClient = true) {
   s3xyDevices[slot].name[0] = '\0';
   s3xyDevices[slot].addressType = 0;
   s3xyDevices[slot].addressTypeKnown = false;
+  s3xyDevices[slot].protocol = S3XY_PROTO_BUTTON;
+  s3xyDevices[slot].hidKeyMask = 0;
   s3xyDevices[slot].singleAction = S3XY_ACTION_NONE;
   s3xyDevices[slot].doubleAction = S3XY_ACTION_NONE;
   s3xyDevices[slot].longAction = S3XY_ACTION_NONE;
@@ -943,7 +958,7 @@ static void s3xyAutoLoadConfig() {
     for (uint8_t i = 0; i < S3XY_MAX_DEVICES; i++) {
       String sa = "a" + String(i), sn = "n" + String(i), si = "i" + String(i);
       String sb = "b" + String(i);
-      String st = "t" + String(i), sv = "v" + String(i);
+      String st = "t" + String(i), sv = "v" + String(i), sp = "p" + String(i);
       String ss = "s" + String(i), sd = "d" + String(i), sl = "l" + String(i);
       String sc = "c" + String(i);
       String addr = p.getString(sa.c_str(), "");
@@ -974,6 +989,7 @@ static void s3xyAutoLoadConfig() {
 
       const uint8_t addressType = p.getUChar(st.c_str(), 0);
       const bool addressTypeKnown = p.getBool(sv.c_str(), false);
+      const uint8_t proto = p.getUChar(sp.c_str(), S3XY_PROTO_BUTTON);
       const uint8_t s = p.getUChar(ss.c_str(), S3XY_ACTION_NONE);
       const uint8_t d = p.getUChar(sd.c_str(), S3XY_ACTION_NONE);
       const uint8_t l = p.getUChar(sl.c_str(), S3XY_ACTION_NONE);
@@ -992,6 +1008,8 @@ static void s3xyAutoLoadConfig() {
       s3xyDevices[i].identityPersistVerified = peerIdLen > 0;
       s3xyDevices[i].addressType = addressType;
       s3xyDevices[i].addressTypeKnown = addressTypeKnown;
+      s3xyDevices[i].protocol = (proto == S3XY_PROTO_HID_REMOTE) ? S3XY_PROTO_HID_REMOTE : S3XY_PROTO_BUTTON;
+      s3xyDevices[i].hidKeyMask = 0;
       s3xyDevices[i].singleAction = s;
       s3xyDevices[i].doubleAction = d;
       s3xyDevices[i].longAction = l;
@@ -1204,6 +1222,7 @@ class S3xyClientCallbacks : public BLEClientCallbacks {
       s3xyDevices[slot_].connected = false;
       s3xyDevices[slot_].subscribed = false;
       s3xyDevices[slot_].secureOk = false;
+      s3xyDevices[slot_].hidKeyMask = 0;
       s3xyDevices[slot_].notifyChar = nullptr;
       s3xyDevices[slot_].idChar = nullptr;
       if (s3xyDevices[slot_].state != S3XY_MAP_ERROR) s3xyDevices[slot_].state = S3XY_MAP_IDLE;
@@ -1265,11 +1284,63 @@ static void s3xyNotifyCallbackForSlot(uint8_t slot, BLERemoteCharacteristic *chr
   if (slot >= S3XY_MAX_DEVICES) return;
 
   bool used = false;
+  uint8_t protocol = S3XY_PROTO_BUTTON;
   portENTER_CRITICAL(&s3xyMux);
   used = s3xyDevices[slot].used;
+  protocol = s3xyDevices[slot].protocol;
   portEXIT_CRITICAL(&s3xyMux);
   if (!used) {
     s3xyLogPush(S3XY_LOG_NOTIFY, "notify for unused slot", data, len, -127, (int8_t)slot);
+    return;
+  }
+
+  if (protocol == S3XY_PROTO_HID_REMOTE) {
+    const uint8_t n = (uint8_t)min(len, (size_t)S3XY_LOG_DATA_MAX);
+    uint8_t action = S3XY_ACTION_NONE;
+    const char *gesture = nullptr;
+    int16_t rssi = -127;
+    BleHidRemoteEventPure ev = {};
+
+    portENTER_CRITICAL(&s3xyMux);
+    S3xyDeviceSlot &d = s3xyDevices[slot];
+    ev = bleHidParseRemoteEventPure(data, len, d.hidKeyMask);
+    if (ev.parsed) {
+      d.hidKeyMask = ev.currentMask;
+      d.notifyCount++;
+      d.lastNotifyMs = millis();
+      d.lastNotifyLen = n;
+      if (n) memcpy(d.lastNotify, data, n);
+      if (ev.risingMask == BLE_HID_KEY_BIT_LEFT) {
+        d.singleCount++;
+        action = d.singleAction;
+        gesture = "hid_left";
+      } else if (ev.risingMask == BLE_HID_KEY_BIT_RIGHT) {
+        d.doubleCount++;
+        action = d.doubleAction;
+        gesture = "hid_right";
+      } else if (ev.risingMask == BLE_HID_KEY_BIT_OK) {
+        d.longCount++;
+        action = d.longAction;
+        gesture = "hid_ok";
+      }
+    } else if (len <= 8) {
+      d.unparsedCount++;
+    }
+    rssi = d.rssi;
+    portEXIT_CRITICAL(&s3xyMux);
+
+    if (gesture) s3xyRunMappedAction(slot, action, gesture);
+
+    if (ev.ambiguous) {
+      s3xyLogPush(S3XY_LOG_NOTIFY, "ambiguous HID key notify", data, len, rssi, (int8_t)slot);
+    } else if (gesture) {
+#if S3XY_DIAGNOSTICS_ENABLED
+      String detail = String("HID ") + gesture;
+      s3xyLogPush(S3XY_LOG_NOTIFY, detail.c_str(), data, len, rssi, (int8_t)slot);
+#endif
+    } else if (!ev.parsed && len <= 8) {
+      s3xyLogPush(S3XY_LOG_NOTIFY, "unparsed HID notify", data, len, rssi, (int8_t)slot);
+    }
     return;
   }
 
@@ -1359,8 +1430,8 @@ static void s3xyDiscoveryAdd(const char *address, const char *name, int16_t rssi
   if (found >= 0) {
     strncpy(s3xyDiscovered[found].address, address, sizeof(s3xyDiscovered[found].address) - 1);
     s3xyDiscovered[found].address[sizeof(s3xyDiscovered[found].address) - 1] = '\0';
-    strncpy(s3xyDiscovered[found].name, (name && name[0]) ? name : "ENH_BTN", sizeof(s3xyDiscovered[found].name) - 1);
-    s3xyDiscovered[found].name[sizeof(s3xyDiscovered[found].name) - 1] = '\0';
+    bleHidCopyUtf8SafePure(s3xyDiscovered[found].name, sizeof(s3xyDiscovered[found].name),
+                           (name && name[0]) ? name : "ENH_BTN");
     s3xyDiscovered[found].rssi = rssi;
   }
   portEXIT_CRITICAL(&s3xyMux);
@@ -1533,16 +1604,24 @@ class S3xyAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
     }
 
     // Manual Add Button discovery is intentionally selective. Unlike registry
-    // reconnect, it uses active scanning and should only show S3XY-like peers.
+    // reconnect, it uses active scanning and should only show S3XY-like peers
+    // or BLE HID remotes (such as Xiaomi Remote Control 2).
     if (mode == S3XY_SCAN_DISCOVERY) {
       String name(dev.getName().c_str());
       const bool nameMatch = (name == "ENH_BTN");
       bool svcMatch = false;
-      if (dev.haveServiceUUID()) svcMatch = dev.isAdvertisingService(BLEUUID(S3XY_SERVICE_UUID));
-      if (!nameMatch && !svcMatch) return;
-      s3xyDiscoveryAdd(addr, name.length() ? name.c_str() : "ENH_BTN", rssi);
+      bool hidSvcMatch = false;
+      if (dev.haveServiceUUID()) {
+        svcMatch = dev.isAdvertisingService(BLEUUID(S3XY_SERVICE_UUID));
+        hidSvcMatch = dev.isAdvertisingService(BLEUUID(BLE_HID_SERVICE_UUID16));
+      }
+      const bool hidAppearMatch = dev.haveAppearance() && bleHidAppearanceMatchesRemotePure(dev.getAppearance());
+      const bool hidNameMatch = bleHidNameMatchesXiaomiRemotePure(name.c_str());
+      const bool hidMatch = hidSvcMatch || hidAppearMatch || hidNameMatch;
+      if (!nameMatch && !svcMatch && !hidMatch) return;
+      s3xyDiscoveryAdd(addr, name.length() ? name.c_str() : (hidMatch ? "BLE HID Remote" : "ENH_BTN"), rssi);
 #if S3XY_DIAGNOSTICS_ENABLED
-      String detail = String("discover addr=") + addr + " t=" + String((unsigned)addressType);
+      String detail = String("discover addr=") + addr + " t=" + String((unsigned)addressType) + (hidMatch ? " hid" : " s3xy");
       s3xyLogPush(S3XY_LOG_SCAN_HIT, detail.c_str(), nullptr, 0, rssi, -1);
 #endif
     }
@@ -1644,6 +1723,7 @@ static void s3xyResetLinkRuntime(uint8_t slot, uint8_t stateAfter) {
     s3xyDevices[slot].connected = false;
     s3xyDevices[slot].subscribed = false;
     s3xyDevices[slot].secureOk = false;
+    s3xyDevices[slot].hidKeyMask = 0;
     s3xyDevices[slot].notifyChar = nullptr;
     s3xyDevices[slot].idChar = nullptr;
     s3xyDevices[slot].rssi = -127;
@@ -1718,6 +1798,7 @@ static void s3xyRuntimeShutdown() {
     s3xyDevices[i].connected = false;
     s3xyDevices[i].subscribed = false;
     s3xyDevices[i].secureOk = false;
+    s3xyDevices[i].hidKeyMask = 0;
     s3xyDevices[i].notifyChar = nullptr;
     s3xyDevices[i].idChar = nullptr;
     s3xyDevices[i].rssi = -127;
@@ -2053,14 +2134,27 @@ static int s3xyProbeTargetIdentity() {
 
 static bool s3xyWriteHandshake(uint8_t slot) {
   if (slot >= S3XY_MAX_DEVICES) return false;
-  bool connected;
+  bool connected, subscribed;
+  uint8_t protocol;
   BLERemoteCharacteristic *idChar;
   int16_t rssi;
   portENTER_CRITICAL(&s3xyMux);
   connected = s3xyDevices[slot].connected;
+  subscribed = s3xyDevices[slot].subscribed;
+  protocol = s3xyDevices[slot].protocol;
   idChar = s3xyDevices[slot].idChar;
   rssi = s3xyDevices[slot].rssi;
   portEXIT_CRITICAL(&s3xyMux);
+  if (protocol == S3XY_PROTO_HID_REMOTE) {
+    if (!connected || !subscribed) {
+      s3xySetSlotError(slot, "HID remote not subscribed");
+      return false;
+    }
+    portENTER_CRITICAL(&s3xyMux);
+    if (s3xyDevices[slot].used && s3xyDevices[slot].connected) s3xyDevices[slot].state = S3XY_MAP_READY;
+    portEXIT_CRITICAL(&s3xyMux);
+    return true;
+  }
   if (!connected || !idChar) {
     s3xySetSlotError(slot, "handshake: ID characteristic unavailable");
     return false;
@@ -2099,6 +2193,136 @@ static bool s3xyEnsureClient(uint8_t slot) {
   return true;
 }
 
+static void s3xyFinishReadyTransition(uint8_t slot, int16_t rssi, bool isHidRemote) {
+  portENTER_CRITICAL(&s3xyMux);
+  s3xyDevices[slot].secureOk = true;
+  s3xyDevices[slot].state = S3XY_MAP_READY;
+  s3xyDevices[slot].manualPaused = false;
+  s3xyDevices[slot].nextAttemptMs = 0;
+  s3xyDevices[slot].consecutiveFailures = 0;
+  portEXIT_CRITICAL(&s3xyMux);
+
+  s3xyRegistrySaveSlot(slot);
+  bool idVerified = false;
+  uint8_t savedPeerLen = 0;
+  portENTER_CRITICAL(&s3xyMux);
+  idVerified = s3xyDevices[slot].identityPersistVerified;
+  savedPeerLen = s3xyDevices[slot].peerIdLen;
+  portEXIT_CRITICAL(&s3xyMux);
+  s3xyLastBleOperationMs = millis();
+  if (isHidRemote) {
+    s3xyLogPush(S3XY_LOG_INFO, "HID remote READY", nullptr, 0, rssi, (int8_t)slot);
+  } else {
+    s3xyLogPush(S3XY_LOG_INFO,
+                savedPeerLen ? (idVerified ? "device READY; 3D49 NVS verified" : "device READY; 3D49 NVS NOT verified")
+                             : "device READY; no 3D49 ID available",
+                nullptr, 0, rssi, (int8_t)slot);
+  }
+
+  // Verify controller-side bond persistence independently from our app registry.
+  const int bondsAfterReady = s3xyLocalBondCount();
+  const uint8_t registeredAfterReady = s3xyRegisteredCount();
+  const bool bondStoreCoversRegistry = (registeredAfterReady == 0) ||
+                                       (bondsAfterReady >= (int)registeredAfterReady);
+  bool wasRepairArmed = false;
+  portENTER_CRITICAL(&s3xyMux);
+  wasRepairArmed = s3xyBootBondRepairArmed;
+  if (wasRepairArmed) {
+    s3xyBondRepairReady++;
+    if (bondStoreCoversRegistry) s3xyBootBondRepairArmed = false;
+    else s3xyBondPersistStillMissing++;
+  }
+  portEXIT_CRITICAL(&s3xyMux);
+#if S3XY_DIAGNOSTICS_ENABLED
+  if (wasRepairArmed) {
+    String d = String("boot bond repair READY; local bonds=") + String(bondsAfterReady) +
+               " registry=" + String(registeredAfterReady) +
+               (bondStoreCoversRegistry ? " persistent" : " incomplete; recovery remains armed");
+    s3xyLogPush(bondStoreCoversRegistry ? S3XY_LOG_SECURITY : S3XY_LOG_ERROR,
+                d.c_str(), nullptr, 0, rssi, (int8_t)slot);
+  }
+#else
+  (void)bondStoreCoversRegistry;
+#endif
+}
+
+static bool s3xyConnectHidService(uint8_t slot, BLEClient *client, BLERemoteService *hidSvc, int16_t rssi) {
+  (void)client;
+  if (!hidSvc) return false;
+  s3xyLogPush(S3XY_LOG_GATT, "service 1812 (HID) found", nullptr, 0, rssi, (int8_t)slot);
+
+  portENTER_CRITICAL(&s3xyMux);
+  s3xyDevices[slot].state = S3XY_MAP_SUBSCRIBING;
+  portEXIT_CRITICAL(&s3xyMux);
+
+  auto notifyCb = s3xyNotifyCallbackForSlotIndex(slot);
+  if (!notifyCb) {
+    s3xySetSlotError(slot, "notify callback slot unavailable");
+    s3xyDisconnectFailedLink(slot, S3XY_MAP_ERROR);
+    return false;
+  }
+
+  // Populate remote characteristic cache before iterating by handle; HOGP devices
+  // expose multiple 0x2A4D Report characteristics with distinct handles.
+  (void)hidSvc->getCharacteristics();
+  std::map<uint16_t, BLERemoteCharacteristic *> *byHandle = hidSvc->getCharacteristicsByHandle();
+  const BLEUUID reportUuid(BLE_HID_REPORT_CHAR_UUID16);
+  const BLEUUID bootInputUuid(BLE_HID_BOOT_INPUT_CHAR_UUID16);
+
+  BLERemoteCharacteristic *firstSubscribed = nullptr;
+  uint8_t subscribedCount = 0;
+
+  if (byHandle) {
+    // Subscribe directly to the notify-capable input reports. Reading the
+    // 0x2908 Report Reference to learn each report ID is deliberately avoided:
+    // that read forces lazy descriptor discovery, which allocates a
+    // BLERemoteDescriptor (and a FreeRTOS semaphore) per descriptor, and the
+    // installed BLE library asserts inside FreeRTOS::Semaphore when that
+    // allocation fails on a tight internal heap. Both HOGP input reports and
+    // the boot keyboard report are enabled here, and duplicate events from a
+    // remote that mirrors its keys into both are collapsed by the rising-edge
+    // tracking in the notify parser.
+    for (auto &kv : *byHandle) {
+      BLERemoteCharacteristic *chr = kv.second;
+      if (!chr || !chr->canNotify()) continue;
+      if (!chr->getUUID().equals(reportUuid) && !chr->getUUID().equals(bootInputUuid)) continue;
+      chr->registerForNotify(notifyCb);
+      vTaskDelay(pdMS_TO_TICKS(S3XY_GATT_SETTLE_MS));
+      if (!firstSubscribed) firstSubscribed = chr;
+      subscribedCount++;
+      if (subscribedCount >= 4) break;
+    }
+  }
+
+  if (subscribedCount == 0 || !firstSubscribed) {
+    s3xySetSlotError(slot, "HID report 2A4D notify unavailable");
+    s3xyDisconnectFailedLink(slot, S3XY_MAP_ERROR);
+    return false;
+  }
+
+  portENTER_CRITICAL(&s3xyMux);
+  S3xyDeviceSlot &d = s3xyDevices[slot];
+  d.protocol = S3XY_PROTO_HID_REMOTE;
+  d.hidKeyMask = 0;
+  d.subscribed = true;
+  d.notifyChar = firstSubscribed;
+  d.idChar = nullptr;
+  if (strncmp(d.name, "S3XY Button ", 12) == 0) {
+    snprintf(d.name, sizeof(d.name), "Mi Remote %02u", (unsigned)(slot + 1));
+  }
+  if (d.singleAction == S3XY_ACTION_NONE &&
+      d.doubleAction == S3XY_ACTION_NONE &&
+      d.longAction == S3XY_ACTION_NONE) {
+    d.singleAction = S3XY_ACTION_LEFT_BLINKER;
+    d.doubleAction = S3XY_ACTION_RIGHT_BLINKER;
+  }
+  portEXIT_CRITICAL(&s3xyMux);
+
+  s3xyLogPush(S3XY_LOG_GATT, "subscribed HID 2A4D notify", nullptr, 0, rssi, (int8_t)slot);
+  s3xyFinishReadyTransition(slot, rssi, true);
+  return true;
+}
+
 static bool s3xyConnectSlot(uint8_t slot) {
   if (!s3xyBluetoothMasterIsEnabled() || !s3xyBleInitialized) return false;
   if (slot >= S3XY_MAX_DEVICES) return false;
@@ -2128,11 +2352,31 @@ static bool s3xyConnectSlot(uint8_t slot) {
     vTaskDelay(pdMS_TO_TICKS(S3XY_DISCONNECT_SETTLE_MS));
   }
 
+  // HOGP peripherals such as the Xiaomi Remote 2 reject the forced
+  // authenticated pairing that S3XY buttons require, and a failed
+  // secureConnection() also tears the link down before GATT discovery can
+  // reach service 1812. Detect them from the saved protocol or from the
+  // advertisement and let the HID path connect without a pre-GATT security
+  // upgrade; the HID service is discovered immediately afterwards anyway.
+  bool hidCandidate = false;
+  portENTER_CRITICAL(&s3xyMux);
+  hidCandidate = (s3xyDevices[slot].protocol == S3XY_PROTO_HID_REMOTE);
+  portEXIT_CRITICAL(&s3xyMux);
+  if (!hidCandidate && s3xyTarget) {
+    hidCandidate = s3xyTarget->isAdvertisingService(BLEUUID(BLE_HID_SERVICE_UUID16));
+    if (!hidCandidate && s3xyTarget->haveAppearance() &&
+        bleHidAppearanceMatchesRemotePure(s3xyTarget->getAppearance())) {
+      hidCandidate = true;
+    }
+  }
+
   // Reset global security bookkeeping before each serialized peer link.
   // With force authentication enabled, the stack can resume a saved bond or
   // negotiate a new Just-Works bond immediately after connection.
-  BLESecurity::resetSecurity();
-  BLESecurity::setForceAuthentication(true);
+  if (!hidCandidate) {
+    BLESecurity::resetSecurity();
+    BLESecurity::setForceAuthentication(true);
+  }
   const uint32_t connectStartedMs = millis();
   const bool connectedNow = client->connect(s3xyTarget);
   const uint32_t connectElapsedMs = millis() - connectStartedMs;
@@ -2152,26 +2396,42 @@ static bool s3xyConnectSlot(uint8_t slot) {
   s3xyDevices[slot].state = S3XY_MAP_SECURING;
   portEXIT_CRITICAL(&s3xyMux);
 
-  // Establish encryption BEFORE GATT discovery. Real S3XY buttons are bonded
-  // peripherals; after a controller reboot they may reject or hide protected
-  // GATT state until SMP has resumed. If our bond store is empty, this becomes
-  // an automatic fresh pairing attempt rather than requiring dashboard Forget/Add.
-  const bool secureNow = client->secureConnection();
-  if (!secureNow || !client->isConnected()) {
-    s3xyLogPush(S3XY_LOG_SECURITY, "secureConnection failed before GATT; short repair retry", nullptr, 0, rssi, (int8_t)slot);
-    portENTER_CRITICAL(&s3xyMux);
-    s3xyBondRepairAttempts++;
-    portEXIT_CRITICAL(&s3xyMux);
-    if (client->isConnected()) client->disconnect();
-    vTaskDelay(pdMS_TO_TICKS(S3XY_DISCONNECT_SETTLE_MS));
-    // A stale local key can prevent re-pairing. Remove only this peer's local
-    // entry; the S3XY registry/action mapping is deliberately preserved.
-    s3xyBestEffortRemoveBond(address);
-    s3xySetSlotError(slot, "security / bond resume failed");
-    s3xyResetLinkRuntime(slot, S3XY_MAP_ERROR);
-    return false;
+  if (hidCandidate) {
+    // HOGP remotes reject the forced authenticated pairing that S3XY buttons
+    // require, and they keep the GATT table closed while the link is
+    // unencrypted: discovery then times out and the peer drops the link.
+    // Just Works (no MITM) encrypts the link without asking for a passkey the
+    // remote cannot provide, which is what the HID service actually requires.
+    BLESecurity::resetSecurity();
+    BLESecurity::setForceAuthentication(false);
+    const bool hidSecure = client->secureConnection();
+    if (hidSecure && client->isConnected()) {
+      s3xyLogPush(S3XY_LOG_SECURITY, "HID link encrypted with Just Works", nullptr, 0, rssi, (int8_t)slot);
+    } else {
+      s3xyLogPush(S3XY_LOG_SECURITY, "HID Just-Works attempt failed; continuing unencrypted", nullptr, 0, rssi, (int8_t)slot);
+    }
+  } else {
+    // Establish encryption BEFORE GATT discovery. Real S3XY buttons are bonded
+    // peripherals; after a controller reboot they may reject or hide protected
+    // GATT state until SMP has resumed. If our bond store is empty, this becomes
+    // an automatic fresh pairing attempt rather than requiring dashboard Forget/Add.
+    const bool secureNow = client->secureConnection();
+    if (!secureNow || !client->isConnected()) {
+      s3xyLogPush(S3XY_LOG_SECURITY, "secureConnection failed before GATT; short repair retry", nullptr, 0, rssi, (int8_t)slot);
+      portENTER_CRITICAL(&s3xyMux);
+      s3xyBondRepairAttempts++;
+      portEXIT_CRITICAL(&s3xyMux);
+      if (client->isConnected()) client->disconnect();
+      vTaskDelay(pdMS_TO_TICKS(S3XY_DISCONNECT_SETTLE_MS));
+      // A stale local key can prevent re-pairing. Remove only this peer's local
+      // entry; the S3XY registry/action mapping is deliberately preserved.
+      s3xyBestEffortRemoveBond(address);
+      s3xySetSlotError(slot, "security / bond resume failed");
+      s3xyResetLinkRuntime(slot, S3XY_MAP_ERROR);
+      return false;
+    }
+    s3xyLogPush(S3XY_LOG_SECURITY, "secure link ready before GATT", nullptr, 0, rssi, (int8_t)slot);
   }
-  s3xyLogPush(S3XY_LOG_SECURITY, "secure link ready before GATT", nullptr, 0, rssi, (int8_t)slot);
 
   portENTER_CRITICAL(&s3xyMux);
   s3xyDevices[slot].state = S3XY_MAP_CONNECTED;
@@ -2180,10 +2440,35 @@ static bool s3xyConnectSlot(uint8_t slot) {
   vTaskDelay(pdMS_TO_TICKS(S3XY_GATT_SETTLE_MS));
   BLERemoteService *svc = client->getService(BLEUUID(S3XY_SERVICE_UUID));
   if (!svc) {
-    s3xySetSlotError(slot, "service 3D46 not found");
-    s3xyDisconnectFailedLink(slot, S3XY_MAP_ERROR);
-    return false;
+    BLERemoteService *hidSvc = client->getService(BLEUUID(BLE_HID_SERVICE_UUID16));
+    if (hidSvc) {
+      return s3xyConnectHidService(slot, client, hidSvc, rssi);
+    }
+    // A HOGP remote can be slow to expose its GATT table right after the link
+    // comes up, and a discovery that returns nothing leaves the map empty.
+    // BLEClient::getServices() only marks the table as retrieved when the map
+    // is non-empty, so re-issuing getService() performs a fresh walk. Give the
+    // peer a moment and retry before declaring the device unsupported.
+    for (uint8_t attempt = 0; attempt < 3 && !svc; attempt++) {
+      vTaskDelay(pdMS_TO_TICKS(500));
+      s3xyLogPush(S3XY_LOG_GATT, "service discovery retry", nullptr, 0, rssi, (int8_t)slot);
+      svc = client->getService(BLEUUID(S3XY_SERVICE_UUID));
+      if (svc) break;
+      hidSvc = client->getService(BLEUUID(BLE_HID_SERVICE_UUID16));
+      if (hidSvc) {
+        return s3xyConnectHidService(slot, client, hidSvc, rssi);
+      }
+    }
+    if (!svc) {
+      s3xySetSlotError(slot, "service 3D46/1812 not found");
+      s3xyDisconnectFailedLink(slot, S3XY_MAP_ERROR);
+      return false;
+    }
   }
+  portENTER_CRITICAL(&s3xyMux);
+  s3xyDevices[slot].protocol = S3XY_PROTO_BUTTON;
+  s3xyDevices[slot].hidKeyMask = 0;
+  portEXIT_CRITICAL(&s3xyMux);
   s3xyLogPush(S3XY_LOG_GATT, "service 3D46 found", nullptr, 0, rssi, (int8_t)slot);
 
 #if S3XY_DIAGNOSTICS_ENABLED
@@ -2281,67 +2566,23 @@ static bool s3xyConnectSlot(uint8_t slot) {
     return false;
   }
 
-  portENTER_CRITICAL(&s3xyMux);
-  s3xyDevices[slot].secureOk = true;
-  s3xyDevices[slot].state = S3XY_MAP_READY;
-  s3xyDevices[slot].manualPaused = false;
-  s3xyDevices[slot].nextAttemptMs = 0;
-  s3xyDevices[slot].consecutiveFailures = 0;
-  portEXIT_CRITICAL(&s3xyMux);
-  // Persist the address type and encrypted 3D49 identity after a complete,
-  // authenticated READY transition. Older registry entries are upgraded
-  // in place the first time they successfully reconnect.
-  s3xyRegistrySaveSlot(slot);
-  bool idVerified = false;
-  uint8_t savedPeerLen = 0;
-  portENTER_CRITICAL(&s3xyMux);
-  idVerified = s3xyDevices[slot].identityPersistVerified;
-  savedPeerLen = s3xyDevices[slot].peerIdLen;
-  portEXIT_CRITICAL(&s3xyMux);
-  s3xyLastBleOperationMs = millis();
-  s3xyLogPush(S3XY_LOG_INFO,
-              savedPeerLen ? (idVerified ? "device READY; 3D49 NVS verified" : "device READY; 3D49 NVS NOT verified")
-                           : "device READY; no 3D49 ID available",
-              nullptr, 0, rssi, (int8_t)slot);
-
-  // Verify controller-side bond persistence independently from our app registry.
-  // If this READY recovered a boot with an empty bond store, user interaction is
-  // no longer required even if the underlying core fails to persist the new key.
-  const int bondsAfterReady = s3xyLocalBondCount();
-  const uint8_t registeredAfterReady = s3xyRegisteredCount();
-  const bool bondStoreCoversRegistry = (registeredAfterReady == 0) ||
-                                       (bondsAfterReady >= (int)registeredAfterReady);
-  bool wasRepairArmed = false;
-  portENTER_CRITICAL(&s3xyMux);
-  wasRepairArmed = s3xyBootBondRepairArmed;
-  if (wasRepairArmed) {
-    s3xyBondRepairReady++;
-    if (bondStoreCoversRegistry) s3xyBootBondRepairArmed = false;
-    else s3xyBondPersistStillMissing++;
-  }
-  portEXIT_CRITICAL(&s3xyMux);
-#if S3XY_DIAGNOSTICS_ENABLED
-  if (wasRepairArmed) {
-    String d = String("boot bond repair READY; local bonds=") + String(bondsAfterReady) +
-               " registry=" + String(registeredAfterReady) +
-               (bondStoreCoversRegistry ? " persistent" : " incomplete; recovery remains armed");
-    s3xyLogPush(bondStoreCoversRegistry ? S3XY_LOG_SECURITY : S3XY_LOG_ERROR,
-                d.c_str(), nullptr, 0, rssi, (int8_t)slot);
-  }
-#endif
+  s3xyFinishReadyTransition(slot, rssi, false);
   return true;
 }
 
 static void s3xyBestEffortRemoteUnpair(uint8_t slot) {
   if (slot >= S3XY_MAX_DEVICES) return;
   bool connected;
+  uint8_t protocol;
   BLERemoteCharacteristic *idChar;
   int16_t rssi;
   portENTER_CRITICAL(&s3xyMux);
   connected = s3xyDevices[slot].connected;
+  protocol = s3xyDevices[slot].protocol;
   idChar = s3xyDevices[slot].idChar;
   rssi = s3xyDevices[slot].rssi;
   portEXIT_CRITICAL(&s3xyMux);
+  if (protocol == S3XY_PROTO_HID_REMOTE) return;
   if (!connected || !idChar) {
     s3xyLogPush(S3XY_LOG_INFO, "remote unpair skipped; button offline", nullptr, 0, rssi, (int8_t)slot);
     return;
@@ -2420,6 +2661,8 @@ static bool s3xyPairAddress(const char *address) {
   s3xyDevices[slot].name[sizeof(s3xyDevices[slot].name)-1] = '\0';
   s3xyDevices[slot].addressType = 0;
   s3xyDevices[slot].addressTypeKnown = false;
+  s3xyDevices[slot].protocol = S3XY_PROTO_BUTTON;
+  s3xyDevices[slot].hidKeyMask = 0;
   s3xyDevices[slot].idHex[0] = '\0';
   memset(s3xyDevices[slot].peerId, 0, sizeof(s3xyDevices[slot].peerId));
   s3xyDevices[slot].peerIdLen = 0;

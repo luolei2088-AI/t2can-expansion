@@ -44,8 +44,11 @@ $sketchName = $sketchFiles[0].Name
 $firmwareName = $sketchFiles[0].BaseName
 
 # Exact menu settings from the ESP32S3 Dev Module screenshot. Unspecified
-# options (CPU, flash mode and PSRAM) retain the installed board defaults.
-$options = 'FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,USBMode=hwcdc,CDCOnBoot=cdc,DFUOnBoot=default,MSCOnBoot=default,DebugLevel=none,EraseFlash=none,EventsCore=1,LoopCore=1,JTAGAdapter=default,UploadMode=default'
+# options (CPU and flash mode) retain the installed board defaults. PSRAM must
+# stay explicit: the esp32s3 board default is Disabled, which leaves the app
+# without PSRAM heap and makes esp_wifi_init fail its static RX buffer
+# allocation, so the AP never starts and webTask retries forever.
+$options = 'FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi,USBMode=hwcdc,CDCOnBoot=cdc,DFUOnBoot=default,MSCOnBoot=default,DebugLevel=none,EraseFlash=none,EventsCore=1,LoopCore=1,JTAGAdapter=default,UploadMode=default'
 $fqbn = "esp32:esp32:esp32s3:$options"
 $runRoot = Join-Path $output ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 $failed = @()
@@ -83,7 +86,18 @@ foreach ($language in @('en', 'zh-CN')) {
     $compileSketch = Join-Path (Join-Path $destination 'work') $firmwareName
     $suffix = if ($language -eq 'zh-CN') { '.zh-CN' } else { '' }
     $releaseName = "$firmwareName$suffix"
-    $cliArgs = @('compile', '--fqbn', $fqbn, '--build-path', $buildPath, '--output-dir', $artifacts, $compileSketch)
+    # Build against the vendored library copies so the result does not depend on
+    # whatever is installed in the Arduino data directory. See
+    # vendor/arduino-libraries/T2CAN-PATCHES.md for the patched BLE library.
+    $vendoredLibraries = Join-Path $compileSketch 'vendor\arduino-libraries'
+    if (!(Test-Path -LiteralPath $vendoredLibraries -PathType Container)) {
+        $vendoredLibraries = Join-Path $sketch 'vendor\arduino-libraries'
+    }
+    $cliArgs = @('compile', '--fqbn', $fqbn, '--build-path', $buildPath, '--output-dir', $artifacts)
+    if (Test-Path -LiteralPath $vendoredLibraries -PathType Container) {
+        $cliArgs += @('--libraries', $vendoredLibraries)
+    }
+    $cliArgs += $compileSketch
     Write-Host "`n=== $language ==="
     Write-Host "Final OTA: $(Join-Path $finalBuild "$releaseName.OTA.bin")"
     Write-Host "Final fullflash: $(Join-Path $finalBuild "$releaseName.FULLFLASH.merged.bin")"
