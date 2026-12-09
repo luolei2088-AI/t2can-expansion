@@ -140,10 +140,128 @@ static void testMatchersAndUtf8SafeCopy() {
   assert(std::strcmp(buf5, "\xE5\xB0\x8F") == 0);
 }
 
+static void testGestureTracker() {
+  BleHidGestureTrackerPure tracker = {};
+  tracker.reset();
+
+  // 1. Zero-latency single click when neither double nor long is enabled
+  tracker.setEnabledMasks(0, 0);
+  auto ev = tracker.onReport(BLE_HID_KEY_BIT_LEFT, 1000, 0, false);
+  assert(ev.fired && ev.keyIndex == BLE_HID_KEY_LEFT && ev.gesture == BLE_HID_GESTURE_SINGLE);
+  // Release should not fire again
+  ev = tracker.onReport(0, 1080, BLE_HID_KEY_BIT_LEFT, false);
+  assert(!ev.fired);
+  ev = tracker.tick(2000);
+  assert(!ev.fired);
+
+  // 2. Only long press enabled: single fires on release, long fires at threshold while held
+  tracker.reset();
+  tracker.setEnabledMasks(0, BLE_HID_KEY_BIT_OK);
+  ev = tracker.onReport(BLE_HID_KEY_BIT_OK, 5000, 0, false);
+  assert(!ev.fired);  // must wait to distinguish single vs long
+  ev = tracker.tick(5599);
+  assert(!ev.fired);
+  ev = tracker.onReport(0, 5200, BLE_HID_KEY_BIT_OK, false);
+  assert(ev.fired && ev.keyIndex == BLE_HID_KEY_OK && ev.gesture == BLE_HID_GESTURE_SINGLE);
+
+  // Now hold past BLE_HID_LONG_PRESS_MS (600 ms)
+  ev = tracker.onReport(BLE_HID_KEY_BIT_OK, 6000, 0, false);
+  assert(!ev.fired);
+  ev = tracker.tick(6599);
+  assert(!ev.fired);
+  ev = tracker.tick(6600);
+  assert(ev.fired && ev.keyIndex == BLE_HID_KEY_OK && ev.gesture == BLE_HID_GESTURE_LONG);
+  // Release after long press must not fire single
+  ev = tracker.onReport(0, 6800, BLE_HID_KEY_BIT_OK, false);
+  assert(!ev.fired);
+
+  // 3. Double click enabled: single waits for gap, double fires on 2nd press
+  tracker.reset();
+  tracker.setEnabledMasks(BLE_HID_KEY_BIT_RIGHT, BLE_HID_KEY_BIT_RIGHT);
+  ev = tracker.onReport(BLE_HID_KEY_BIT_RIGHT, 10000, 0, false);
+  assert(!ev.fired);
+  ev = tracker.onReport(0, 10080, BLE_HID_KEY_BIT_RIGHT, false);
+  assert(!ev.fired);  // waiting for double-click window
+  ev = tracker.tick(10399);
+  assert(!ev.fired);
+  ev = tracker.tick(10400);  // 10080 + 320
+  assert(ev.fired && ev.keyIndex == BLE_HID_KEY_RIGHT && ev.gesture == BLE_HID_GESTURE_SINGLE);
+
+  // Two presses within 320ms -> DOUBLE on 2nd press, nothing on 2nd release
+  ev = tracker.onReport(BLE_HID_KEY_BIT_RIGHT, 20000, 0, false);
+  assert(!ev.fired);
+  ev = tracker.onReport(0, 20070, BLE_HID_KEY_BIT_RIGHT, false);
+  assert(!ev.fired);
+  ev = tracker.onReport(BLE_HID_KEY_BIT_RIGHT, 20200, 0, false);
+  assert(ev.fired && ev.keyIndex == BLE_HID_KEY_RIGHT && ev.gesture == BLE_HID_GESTURE_DOUBLE);
+  ev = tracker.onReport(0, 20280, BLE_HID_KEY_BIT_RIGHT, false);
+  assert(!ev.fired);
+  ev = tracker.tick(21000);
+  assert(!ev.fired);
+
+  // 4. uint32_t wrap-around safety
+  tracker.reset();
+  tracker.setEnabledMasks(0, BLE_HID_KEY_BIT_LEFT);
+  ev = tracker.onReport(BLE_HID_KEY_BIT_LEFT, 0xFFFFFF00u, 0, false);
+  assert(!ev.fired);
+  ev = tracker.tick(0xFFFFFF00u + 600u);  // wraps past 0
+  assert(ev.fired && ev.keyIndex == BLE_HID_KEY_LEFT && ev.gesture == BLE_HID_GESTURE_LONG);
+}
+
+static void testExtendedRemoteKeys() {
+  // Keyboard Up/Down/Power/Back/Home/Menu in 6-byte report
+  const uint8_t up[6] = {0x52, 0x00, 0x00, 0x00, 0x00, 0x00};
+  auto ev = bleHidParseRemoteEventPure(up, sizeof(up), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_UP);
+
+  const uint8_t down[6] = {0x51, 0x00, 0x00, 0x00, 0x00, 0x00};
+  ev = bleHidParseRemoteEventPure(down, sizeof(down), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_DOWN);
+
+  const uint8_t esc[6] = {0x29, 0x00, 0x00, 0x00, 0x00, 0x00};
+  ev = bleHidParseRemoteEventPure(esc, sizeof(esc), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_BACK);
+
+  // Consumer Control 2-byte reports: Vol+, Vol-, Home, Back, Power, Voice, Menu, TV
+  const uint8_t volUp[2] = {0xE9, 0x00};
+  ev = bleHidParseRemoteEventPure(volUp, sizeof(volUp), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_VOL_UP);
+
+  const uint8_t volDn[2] = {0xEA, 0x00};
+  ev = bleHidParseRemoteEventPure(volDn, sizeof(volDn), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_VOL_DOWN);
+
+  const uint8_t home[2] = {0x23, 0x02};
+  ev = bleHidParseRemoteEventPure(home, sizeof(home), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_HOME);
+
+  const uint8_t back[2] = {0x24, 0x02};
+  ev = bleHidParseRemoteEventPure(back, sizeof(back), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_BACK);
+
+  const uint8_t power[2] = {0x30, 0x00};
+  ev = bleHidParseRemoteEventPure(power, sizeof(power), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_POWER);
+
+  const uint8_t voice[2] = {0x21, 0x02};
+  ev = bleHidParseRemoteEventPure(voice, sizeof(voice), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_VOICE);
+
+  const uint8_t menu[2] = {0x40, 0x00};
+  ev = bleHidParseRemoteEventPure(menu, sizeof(menu), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_MENU);
+
+  const uint8_t tv[2] = {0x89, 0x00};
+  ev = bleHidParseRemoteEventPure(tv, sizeof(tv), 0);
+  assert(ev.parsed && ev.risingMask == BLE_HID_KEY_BIT_TV);
+}
+
 int main() {
   testXiaomi6ByteReports();
   testOtherReportFormatsAndVoiceIgnore();
   testMatchersAndUtf8SafeCopy();
+  testGestureTracker();
+  testExtendedRemoteKeys();
   std::printf("ble_hid_remote_pure unit tests PASS\n");
   return 0;
 }

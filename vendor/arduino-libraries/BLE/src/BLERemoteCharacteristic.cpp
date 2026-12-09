@@ -1048,14 +1048,26 @@ bool BLERemoteCharacteristic::setNotify(uint16_t val, notify_callback notifyCall
     // per attribute and aborts on this core when the descriptor's FreeRTOS
     // semaphore cannot be created. The CCCD follows the characteristic value
     // handle; HID report characteristics can carry a 0x2908 before it, so the
-    // next two handles are probed and the first successful write wins.
-    uint16_t conn = getRemoteService()->getClient()->getConnId();
+    // next two handles are probed synchronously and the first accepted write wins.
+    BLEClient *pClient = getRemoteService()->getClient();
+    if (!pClient || !pClient->isConnected()) {
+      return false;
+    }
+    uint16_t conn = pClient->getConnId();
     uint8_t payload[2] = {(uint8_t)(val & 0xFF), (uint8_t)((val >> 8) & 0xFF)};
     for (uint16_t delta = 1; delta <= 2; ++delta) {
-      int rc = ble_gattc_write_flat(conn, (uint16_t)(m_handle + delta), payload, sizeof(payload), nullptr, nullptr);
-      if (rc == 0) {
+      BLETaskData taskData(this);
+      int rc = ble_gattc_write_flat(conn, (uint16_t)(m_handle + delta), payload, sizeof(payload), BLERemoteCharacteristic::onWriteCB, &taskData);
+      if (rc != 0) {
+        continue;
+      }
+      BLEUtils::taskWait(taskData, BLE_NPL_TIME_FOREVER);
+      if (taskData.m_flags == 0 || taskData.m_flags == BLE_HS_EDONE) {
         m_descriptorsRetrieved = true;
         return true;
+      }
+      if (taskData.m_flags == BLE_HS_ENOTCONN || !pClient->isConnected()) {
+        return false;
       }
     }
     return false;

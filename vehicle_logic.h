@@ -2858,6 +2858,226 @@ static void tsl9InputServiceCanA() {
       tsl9InputCanATemplateMs, tsl9InputSendCanA);
 }
 
+// Button-triggered right-scroll step (+/-1) for cruise speed adjustment on
+// Body CAN (0x3C2 MUX 1) for stalked Model 3/Y on Body+Chassis topology.
+static portMUX_TYPE cruiseScrollMux = portMUX_INITIALIZER_UNLOCKED;
+static int8_t cruiseScrollQueue[8] = {};
+static uint8_t cruiseScrollHead = 0;
+static uint8_t cruiseScrollTail = 0;
+static uint8_t cruiseScrollCount = 0;
+static bool cruiseScrollCleanupPending = false;
+static uint32_t cruiseScrollCleanupDueMs = 0;
+
+static bool requestCruiseSpeedStepFromButton(int8_t dir) {
+  if (dir != 1 && dir != -1) return false;
+  if (!activeProfileTsl9InputOnBodyCanA()) return false;
+  bool queued = false;
+  portENTER_CRITICAL(&cruiseScrollMux);
+  if (cruiseScrollCount < (uint8_t)(sizeof(cruiseScrollQueue) / sizeof(cruiseScrollQueue[0]))) {
+    cruiseScrollQueue[cruiseScrollTail] = dir;
+    cruiseScrollTail = (uint8_t)((cruiseScrollTail + 1u) % (uint8_t)(sizeof(cruiseScrollQueue) / sizeof(cruiseScrollQueue[0])));
+    cruiseScrollCount++;
+    queued = true;
+  }
+  portEXIT_CRITICAL(&cruiseScrollMux);
+  return queued;
+}
+
+static bool cruiseScrollValidateCanA(struct can_frame *out, void *arg) {
+  if (!out || !arg) return false;
+  if (!activeProfileTsl9InputOnBodyCanA()) return false;
+  const int8_t tick = *(const int8_t *)arg;
+  const uint32_t now = (uint32_t)millis();
+  struct can_frame stock = {};
+  bool fresh = false;
+  portENTER_CRITICAL(&tsl9InputMux);
+  fresh = tsl9InputCanATemplateValid &&
+          (uint32_t)(now - tsl9InputCanATemplateMs) <= 1000u;
+  if (fresh) stock = tsl9InputCanATemplate;
+  portEXIT_CRITICAL(&tsl9InputMux);
+  if (!fresh || stock.can_dlc < 8 || tsl9InputMuxPure(stock.data) != TSL9_INPUT_MUX1_PURE) {
+    return false;
+  }
+  *out = stock;
+  out->data[3] = (uint8_t)((out->data[3] & 0xC0u) | tsl9InputEncodeSignedSixBitPure(tick));
+  if (tick == 0) out->data[6] |= 0x10u;
+  else out->data[6] &= (uint8_t)~0x10u;
+  return true;
+}
+
+static void cruiseSpeedServiceCanA() {
+  if (!activeProfileTsl9InputOnBodyCanA()) return;
+  const uint32_t now = (uint32_t)millis();
+  bool needCleanup = false;
+  int8_t nextTick = 0;
+  portENTER_CRITICAL(&cruiseScrollMux);
+  if (cruiseScrollCleanupPending) {
+    if ((int32_t)(now - cruiseScrollCleanupDueMs) >= 0) {
+      needCleanup = true;
+    }
+  } else if (cruiseScrollCount > 0) {
+    nextTick = cruiseScrollQueue[cruiseScrollHead];
+  }
+  portEXIT_CRITICAL(&cruiseScrollMux);
+
+  if (needCleanup) {
+    struct can_frame out = {};
+    int8_t zeroTick = 0;
+    MCP2515::ERROR err = MCP2515::ERROR_FAIL;
+    const bool attempted = canTxMcpSendValidated(&out, canTxEpochSnapshot(), cruiseScrollValidateCanA, &zeroTick, err);
+    if (attempted && err == MCP2515::ERROR_OK) {
+      portENTER_CRITICAL(&cruiseScrollMux);
+      cruiseScrollCleanupPending = false;
+      portEXIT_CRITICAL(&cruiseScrollMux);
+    } else {
+      // Retry cleanup on next tick if bus/template wasn't ready
+      portENTER_CRITICAL(&cruiseScrollMux);
+      cruiseScrollCleanupDueMs = now + 20u;
+      portEXIT_CRITICAL(&cruiseScrollMux);
+    }
+    return;
+  }
+
+  if (nextTick != 0) {
+    struct can_frame out = {};
+    MCP2515::ERROR err = MCP2515::ERROR_FAIL;
+    const bool attempted = canTxMcpSendValidated(&out, canTxEpochSnapshot(), cruiseScrollValidateCanA, &nextTick, err);
+    if (attempted && err == MCP2515::ERROR_OK) {
+      portENTER_CRITICAL(&cruiseScrollMux);
+      if (cruiseScrollCount > 0) {
+        cruiseScrollHead = (uint8_t)((cruiseScrollHead + 1u) % (uint8_t)(sizeof(cruiseScrollQueue) / sizeof(cruiseScrollQueue[0])));
+        cruiseScrollCount--;
+      }
+      cruiseScrollCleanupPending = true;
+      cruiseScrollCleanupDueMs = now + 100u;
+      portEXIT_CRITICAL(&cruiseScrollMux);
+    }
+  }
+}
+
+// Button-triggered right-stalk long pull (0x229 pos=4 for ~1000ms, then pos=0)
+// to sync AP/TACC set speed to current speed limit on stalked Body+Chassis cars.
+static portMUX_TYPE apStalkSyncMux = portMUX_INITIALIZER_UNLOCKED;
+static bool apStalkSyncActive = false;
+static bool apStalkSyncReleasePending = false;
+static uint32_t apStalkSyncEndMs = 0;
+static uint32_t apStalkSyncNextTxMs = 0;
+static uint8_t apStalkSyncCounter = 0;
+static bool apStalkSyncCounterInit = false;
+static ContApStockFrame apStalkSyncStock = {};
+
+static void apStalkSyncObserveCanA(const struct can_frame &incoming) {
+  if (incoming.can_id != 0x229u || incoming.can_dlc != 3u) return;
+  ContApStockFrame f = {};
+  f.valid = true;
+  f.route = ContApRoute::BodyA;
+  f.id = 0x229u;
+  f.dlc = 3u;
+  f.rxMs = (uint32_t)millis();
+  memcpy(f.data, incoming.data, 3u);
+  if (!continuousApStalkCrcValidPure(f)) return;
+  portENTER_CRITICAL(&apStalkSyncMux);
+  apStalkSyncStock = f;
+  portEXIT_CRITICAL(&apStalkSyncMux);
+}
+
+static bool requestApSyncSpeedLimitFromButton() {
+  if (!activeProfileTsl9InputOnBodyCanA() || activeTurnSignalVariant != TURN_SIGNAL_STALK) {
+    return false;
+  }
+  const uint32_t now = (uint32_t)millis();
+  portENTER_CRITICAL(&apStalkSyncMux);
+  if (!apStalkSyncActive && !apStalkSyncReleasePending) {
+    apStalkSyncActive = true;
+    apStalkSyncEndMs = now + 1000u;
+    apStalkSyncNextTxMs = now;
+    apStalkSyncCounterInit = false;
+  }
+  portEXIT_CRITICAL(&apStalkSyncMux);
+  return true;
+}
+
+static bool apStalkSyncValidateCanA(struct can_frame *out, void *arg) {
+  if (!out || !arg) return false;
+  if (!activeProfileTsl9InputOnBodyCanA() || activeTurnSignalVariant != TURN_SIGNAL_STALK) return false;
+  if (continuousApOwnsInputRoute(ContApRoute::BodyA)) return false;
+  const uint8_t pos = *(const uint8_t *)arg;
+  const uint32_t now = (uint32_t)millis();
+
+  uint8_t counter = 0;
+  bool stockFresh = false;
+  portENTER_CRITICAL(&apStalkSyncMux);
+  stockFresh = continuousApStalkCrcValidPure(apStalkSyncStock) &&
+               (uint32_t)(now - apStalkSyncStock.rxMs) <= 1000u;
+  if (stockFresh) {
+    if (!apStalkSyncCounterInit) {
+      apStalkSyncCounter = (uint8_t)((apStalkSyncStock.data[1] + 1u) & 0x0Fu);
+      apStalkSyncCounterInit = true;
+    } else {
+      apStalkSyncCounter = (uint8_t)((apStalkSyncCounter + 1u) & 0x0Fu);
+    }
+    counter = apStalkSyncCounter;
+  }
+  portEXIT_CRITICAL(&apStalkSyncMux);
+  if (!stockFresh) return false;
+
+  ContApStockFrame built = {};
+  if (!continuousApBuildStalkPure(pos, counter, built)) return false;
+  out->can_id = built.id;
+  out->can_dlc = built.dlc;
+  memcpy(out->data, built.data, 8u);
+  return true;
+}
+
+static void apRightStalkSyncServiceCanA() {
+  if (!activeProfileTsl9InputOnBodyCanA() || activeTurnSignalVariant != TURN_SIGNAL_STALK) return;
+  const uint32_t now = (uint32_t)millis();
+  bool active = false;
+  bool releasePending = false;
+  bool sendHold = false;
+
+  portENTER_CRITICAL(&apStalkSyncMux);
+  active = apStalkSyncActive;
+  releasePending = apStalkSyncReleasePending;
+  if (active) {
+    if ((int32_t)(now - apStalkSyncEndMs) >= 0) {
+      apStalkSyncActive = false;
+      apStalkSyncReleasePending = true;
+      active = false;
+      releasePending = true;
+    } else if ((int32_t)(now - apStalkSyncNextTxMs) >= 0) {
+      sendHold = true;
+    }
+  }
+  portEXIT_CRITICAL(&apStalkSyncMux);
+
+  if (releasePending) {
+    struct can_frame out = {};
+    uint8_t pos = 0u;
+    MCP2515::ERROR err = MCP2515::ERROR_FAIL;
+    const bool attempted = canTxMcpSendValidated(&out, canTxEpochSnapshot(), apStalkSyncValidateCanA, &pos, err);
+    if (attempted && err == MCP2515::ERROR_OK) {
+      portENTER_CRITICAL(&apStalkSyncMux);
+      apStalkSyncReleasePending = false;
+      apStalkSyncCounterInit = false;
+      portEXIT_CRITICAL(&apStalkSyncMux);
+    }
+    return;
+  }
+
+  if (sendHold) {
+    struct can_frame out = {};
+    uint8_t pos = 4u;
+    MCP2515::ERROR err = MCP2515::ERROR_FAIL;
+    const bool attempted = canTxMcpSendValidated(&out, canTxEpochSnapshot(), apStalkSyncValidateCanA, &pos, err);
+    portENTER_CRITICAL(&apStalkSyncMux);
+    if (apStalkSyncActive) {
+      apStalkSyncNextTxMs = now + ((attempted && err == MCP2515::ERROR_OK) ? 40u : 20u);
+    }
+    portEXIT_CRITICAL(&apStalkSyncMux);
+  }
+}
+
 static void tsl9InputServiceCanB() {
   if (tsl9ModelSFixedFramesSelected()) {
     tsl9InputServiceRoute(false, tsl9InputCanBTemplate, tsl9InputCanBTemplateValid,

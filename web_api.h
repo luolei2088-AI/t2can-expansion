@@ -1607,7 +1607,7 @@ static bool wifiApConfigValid(const String &ssid, const String &password, String
 
 static void wifiApLoadConfig(String &ssid, String &password) {
   wifiApBuildDefaultSsid(ssid);
-  password = "12345678";
+  password = "t2can2026";
   Preferences p;
   if (p.begin("wifiap", true)) {
     const String storedSsid = p.getString("ssid", "");
@@ -1654,7 +1654,7 @@ static bool wifiApActivate(const String &requestedSsid, const String &requestedP
 
   String fallbackSsid;
   wifiApBuildDefaultSsid(fallbackSsid);
-  const String fallbackPassword = "12345678";
+  const String fallbackPassword = "t2can2026";
   T2CAN_SERIAL_PRINTLN("WiFi: custom AP failed; restoring fail-safe default AP");
   if (!wifiApStartOnce(fallbackSsid, fallbackPassword)) return false;
   wifiApPersistConfig(fallbackSsid, fallbackPassword);
@@ -1674,7 +1674,7 @@ static String wifiApStatusJson() {
   JsonWriterArduino jw(j);
   jw.boolean("ok", true);
   jw.string("ssid", wifiApJsonEscape(ssid));
-  jw.boolean("passwordIsDefault", password == "12345678");
+  jw.boolean("passwordIsDefault", password == "t2can2026");
   jw.string("ip", WiFi.softAPIP().toString());
   jw.finish();
   return j;
@@ -1920,6 +1920,48 @@ static void httpS3xyDeviceAction() {
     return;
   }
   server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void httpS3xyTestAction() {
+  if (!server.hasArg("action")) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"action required\"}");
+    return;
+  }
+  uint8_t action = S3XY_ACTION_NONE;
+  if (!s3xyActionParseKnown(server.arg("action"), action) || action == S3XY_ACTION_NONE) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid action\"}");
+    return;
+  }
+  if (!s3xyActionSupportedForCurrentProfile(action)) {
+    String msg = "{\"ok\":false,\"error\":\"";
+    msg += s3xyActionLabel(action);
+    msg += " unavailable for current CAN topology\"}";
+    server.send(409, "application/json", msg);
+    return;
+  }
+  bool dispatched = false;
+  if (action == S3XY_ACTION_LEFT_BLINKER) dispatched = requestTurnSignalPulseFromButton(1);
+  else if (action == S3XY_ACTION_RIGHT_BLINKER) dispatched = requestTurnSignalPulseFromButton(2);
+  else if (action == S3XY_ACTION_AP_LEFT_LANE_CHANGE) dispatched = requestTurnSignalPulseFromButton(1, true);
+  else if (action == S3XY_ACTION_AP_RIGHT_LANE_CHANGE) dispatched = requestTurnSignalPulseFromButton(2, true);
+  else if (action == S3XY_ACTION_CRUISE_SPEED_UP) dispatched = requestCruiseSpeedStepFromButton(1);
+  else if (action == S3XY_ACTION_CRUISE_SPEED_DOWN) dispatched = requestCruiseSpeedStepFromButton(-1);
+  else if (action == S3XY_ACTION_AP_SYNC_SPEED_LIMIT) dispatched = requestApSyncSpeedLimitFromButton();
+  else if (action == S3XY_ACTION_NOA_CANCEL) { handleS3xySingleAction(); dispatched = true; }
+  else if (action == S3XY_ACTION_ACCEL_MODE_TOGGLE) { requestPedalMapToggleFromButton(); dispatched = true; }
+  else if (action == S3XY_ACTION_PERFORMANCE_MODE) { requestPedalMapPerformanceFromButton(); dispatched = true; }
+  else if (action == S3XY_ACTION_TLSSC_TOGGLE) { toggleTlsscEnabledFromButton(); dispatched = true; }
+  else if (action == S3XY_ACTION_BATTERY_PREHEAT) { togglePreheatEnabledFromButton(); dispatched = true; }
+  else if (action == S3XY_ACTION_AUTO_BLINKER_TOGGLE) { toggleAutoBlinkerEnabledFromButton(); dispatched = true; }
+  else if (action == S3XY_ACTION_FSD_TOGGLE) dispatched = fsdLabToggleFromButton(false);
+  else if (action == S3XY_ACTION_FSD_VISUALISATION) dispatched = fsdLabToggleFromButton(true);
+  else {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"action not directly testable\"}");
+    return;
+  }
+  String resp = String("{\"ok\":true,\"action\":\"") + s3xyActionCode(action) +
+                "\",\"dispatched\":" + (dispatched ? "true" : "false") + "}";
+  server.send(200, "application/json", resp);
 }
 
 static void httpS3xyDeviceAuto() {
@@ -5982,6 +6024,7 @@ static void webTask(void *arg) {
     server.on("/api/s3xy/device/handshake", HTTP_POST, httpS3xyDeviceHandshake);
     server.on("/api/s3xy/device/rename", HTTP_POST, httpS3xyDeviceRename);
     server.on("/api/s3xy/device/action", HTTP_POST, httpS3xyDeviceAction);
+    server.on("/api/s3xy/test-action", HTTP_POST, httpS3xyTestAction);
     server.on("/api/s3xy/device/auto", HTTP_POST, httpS3xyDeviceAuto);
     server.on("/api/s3xy/auto-enable", HTTP_POST, httpS3xyAutoEnable);
     server.on("/api/s3xy/auto-disable", HTTP_POST, httpS3xyAutoDisable);

@@ -81,6 +81,8 @@ static void handleS3xySingleAction();
 static void requestPedalMapToggleFromButton();
 static bool fsdLabSupported();
 static bool fsdLabToggleFromButton(bool visualisationOnly);
+static bool requestCruiseSpeedStepFromButton(int8_t dir);
+static bool requestApSyncSpeedLimitFromButton();
 
 enum S3xyMapState : uint8_t {
   S3XY_MAP_OFF = 0,
@@ -116,7 +118,10 @@ enum S3xyAction : uint8_t {
   S3XY_ACTION_FSD_VISUALISATION = 14,
   S3XY_ACTION_AP_RIGHT_LANE_CHANGE = 15,
   S3XY_ACTION_AP_LEFT_LANE_CHANGE = 16,
-  S3XY_ACTION_BATTERY_PREHEAT = 17
+  S3XY_ACTION_BATTERY_PREHEAT = 17,
+  S3XY_ACTION_CRUISE_SPEED_UP = 18,
+  S3XY_ACTION_CRUISE_SPEED_DOWN = 19,
+  S3XY_ACTION_AP_SYNC_SPEED_LIMIT = 20
 };
 
 enum S3xyCommandType : uint8_t {
@@ -170,10 +175,12 @@ struct S3xyDeviceSlot {
   volatile uint8_t addressType;
   volatile bool addressTypeKnown;
   volatile uint8_t protocol;
-  volatile uint8_t hidKeyMask;
+  volatile uint16_t hidKeyMask;
   volatile uint8_t singleAction;
   volatile uint8_t doubleAction;
   volatile uint8_t longAction;
+  uint8_t hidActions[BLE_HID_KEY_COUNT][BLE_HID_GESTURE_COUNT];
+  BleHidGestureTrackerPure hidTracker;
   volatile bool autoConnect;
 
   volatile uint8_t state;
@@ -192,6 +199,7 @@ struct S3xyDeviceSlot {
   volatile uint32_t lastNotifyMs;
   volatile uint8_t lastNotifyLen;
   uint8_t lastNotify[S3XY_LOG_DATA_MAX];
+  char lastHidGesture[32];
   char lastError[64];
   char idHex[64];
   uint8_t peerId[S3XY_PEER_ID_MAX];
@@ -265,6 +273,9 @@ static volatile uint32_t s3xyLeftBlinkerActionPending = 0;
 static volatile uint32_t s3xyRightBlinkerActionPending = 0;
 static volatile uint32_t s3xyApRightLaneChangePending = 0;
 static volatile uint32_t s3xyApLeftLaneChangePending = 0;
+static volatile uint32_t s3xyCruiseSpeedUpPending = 0;
+static volatile uint32_t s3xyCruiseSpeedDownPending = 0;
+static volatile uint32_t s3xyApSyncSpeedLimitPending = 0;
 
 enum S3xyPendingClearScope : uint8_t {
   S3XY_PENDING_CAN_RECOVERY,
@@ -291,6 +302,9 @@ static void s3xyClearPendingActionsLocked(S3xyPendingClearScope scope) {
     s3xyApLeftLaneChangePending = 0;
     s3xyLeftBlinkerActionPending = 0;
     s3xyRightBlinkerActionPending = 0;
+    s3xyCruiseSpeedUpPending = 0;
+    s3xyCruiseSpeedDownPending = 0;
+    s3xyApSyncSpeedLimitPending = 0;
   }
 }
 
@@ -371,6 +385,9 @@ static const char *s3xyActionCode(uint8_t action) {
   if (action == S3XY_ACTION_RIGHT_BLINKER) return "right_blinker";
   if (action == S3XY_ACTION_AP_RIGHT_LANE_CHANGE) return "ap_right_lane_change";
   if (action == S3XY_ACTION_AP_LEFT_LANE_CHANGE) return "ap_left_lane_change";
+  if (action == S3XY_ACTION_CRUISE_SPEED_UP) return "cruise_speed_up";
+  if (action == S3XY_ACTION_CRUISE_SPEED_DOWN) return "cruise_speed_down";
+  if (action == S3XY_ACTION_AP_SYNC_SPEED_LIMIT) return "ap_sync_speed_limit";
   return "none";
 }
 
@@ -392,6 +409,9 @@ static const char *s3xyActionLabel(uint8_t action) {
   if (action == S3XY_ACTION_RIGHT_BLINKER) return "Right Blinker";
   if (action == S3XY_ACTION_AP_RIGHT_LANE_CHANGE) return "AP Right Lane Change";
   if (action == S3XY_ACTION_AP_LEFT_LANE_CHANGE) return "AP Left Lane Change";
+  if (action == S3XY_ACTION_CRUISE_SPEED_UP) return "Cruise Speed +";
+  if (action == S3XY_ACTION_CRUISE_SPEED_DOWN) return "Cruise Speed -";
+  if (action == S3XY_ACTION_AP_SYNC_SPEED_LIMIT) return "Sync Speed Limit";
   return "None";
 }
 
@@ -405,6 +425,10 @@ static bool s3xyActionSupportedForCurrentProfile(uint8_t action) {
   if (action == S3XY_ACTION_LEFT_BLINKER || action == S3XY_ACTION_RIGHT_BLINKER ||
       action == S3XY_ACTION_AP_LEFT_LANE_CHANGE || action == S3XY_ACTION_AP_RIGHT_LANE_CHANGE)
     return activeTurnSignalVariant != TURN_SIGNAL_UNSET;
+  if (action == S3XY_ACTION_CRUISE_SPEED_UP || action == S3XY_ACTION_CRUISE_SPEED_DOWN)
+    return activeProfileTsl9InputOnBodyCanA();
+  if (action == S3XY_ACTION_AP_SYNC_SPEED_LIMIT)
+    return activeProfileTsl9InputOnBodyCanA() && activeTurnSignalVariant == TURN_SIGNAL_STALK;
   return true;
 }
 
@@ -427,6 +451,9 @@ static bool s3xyActionParseKnown(const String &s, uint8_t &out) {
   if (s == "right_blinker" || s == "Right Blinker") { out = S3XY_ACTION_RIGHT_BLINKER; return true; }
   if (s == "ap_right_lane_change" || s == "AP Right Lane Change") { out = S3XY_ACTION_AP_RIGHT_LANE_CHANGE; return true; }
   if (s == "ap_left_lane_change" || s == "AP Left Lane Change") { out = S3XY_ACTION_AP_LEFT_LANE_CHANGE; return true; }
+  if (s == "cruise_speed_up" || s == "Cruise Speed +") { out = S3XY_ACTION_CRUISE_SPEED_UP; return true; }
+  if (s == "cruise_speed_down" || s == "Cruise Speed -") { out = S3XY_ACTION_CRUISE_SPEED_DOWN; return true; }
+  if (s == "ap_sync_speed_limit" || s == "Sync Speed Limit") { out = S3XY_ACTION_AP_SYNC_SPEED_LIMIT; return true; }
   return false;
 }
 
@@ -729,6 +756,56 @@ static void s3xyDefaultName(uint8_t slot, char *out, size_t outLen) {
   snprintf(out, outLen, "S3XY Button %02u", (unsigned)(slot + 1));
 }
 
+static const char *s3xyHidKeyName(uint8_t keyIndex) {
+  static const char *const kNames[BLE_HID_KEY_COUNT] = {
+    "left", "right", "ok", "up", "down", "power",
+    "voice", "back", "vol_up", "vol_down", "home", "menu", "tv"
+  };
+  return (keyIndex < BLE_HID_KEY_COUNT) ? kNames[keyIndex] : "unknown";
+}
+
+static void s3xySyncHidTrackerMasksLocked(uint8_t slot) {
+  if (slot >= S3XY_MAX_DEVICES) return;
+  uint16_t dblMask = 0;
+  uint16_t lngMask = 0;
+  for (uint8_t k = 0; k < BLE_HID_KEY_COUNT; ++k) {
+    const uint16_t bit = (uint16_t)(1u << k);
+    if (s3xyDevices[slot].hidActions[k][BLE_HID_GESTURE_DOUBLE] != S3XY_ACTION_NONE) dblMask |= bit;
+    if (s3xyDevices[slot].hidActions[k][BLE_HID_GESTURE_LONG] != S3XY_ACTION_NONE) lngMask |= bit;
+  }
+  s3xyDevices[slot].hidTracker.setEnabledMasks(dblMask, lngMask);
+}
+
+static bool s3xyParseHidGestureKey(const String &gesture, uint8_t &keyOut, uint8_t &gestOut) {
+  int sep = gesture.lastIndexOf('_');
+  if (sep <= 0) return false;
+  String k = gesture.substring(0, sep);
+  String g = gesture.substring(sep + 1);
+  bool foundKey = false;
+  for (uint8_t i = 0; i < BLE_HID_KEY_COUNT; ++i) {
+    if (k == s3xyHidKeyName(i)) {
+      keyOut = i;
+      foundKey = true;
+      break;
+    }
+  }
+  if (!foundKey) return false;
+
+  if (g == "single") gestOut = BLE_HID_GESTURE_SINGLE;
+  else if (g == "double") gestOut = BLE_HID_GESTURE_DOUBLE;
+  else if (g == "long") gestOut = BLE_HID_GESTURE_LONG;
+  else return false;
+  return true;
+}
+
+static const char *s3xyHidGestureLabel(uint8_t keyIndex, uint8_t gesture) {
+  static char buf[32];
+  static const char *const kGestNames[BLE_HID_GESTURE_COUNT] = {"single", "double", "long"};
+  if (keyIndex >= BLE_HID_KEY_COUNT || gesture >= BLE_HID_GESTURE_COUNT) return "hid_unknown";
+  snprintf(buf, sizeof(buf), "hid_%s_%s", s3xyHidKeyName(keyIndex), kGestNames[gesture]);
+  return buf;
+}
+
 static void s3xyRegistrySaveSlot(uint8_t slot) {
   if (slot >= S3XY_MAX_DEVICES) return;
   bool used;
@@ -736,6 +813,7 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
   uint8_t peerId[S3XY_PEER_ID_MAX] = {};
   uint8_t peerIdLen = 0;
   uint8_t addressType, protocol, singleAction, doubleAction, longAction;
+  uint8_t hidActions[BLE_HID_KEY_COUNT][BLE_HID_GESTURE_COUNT] = {};
   bool addressTypeKnown, autoConnect;
   portENTER_CRITICAL(&s3xyMux);
   used = s3xyDevices[slot].used;
@@ -751,6 +829,7 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
   singleAction = s3xyDevices[slot].singleAction;
   doubleAction = s3xyDevices[slot].doubleAction;
   longAction = s3xyDevices[slot].longAction;
+  memcpy(hidActions, s3xyDevices[slot].hidActions, sizeof(hidActions));
   autoConnect = s3xyDevices[slot].autoConnect;
   portEXIT_CRITICAL(&s3xyMux);
 
@@ -766,6 +845,7 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
   String sb = "b" + String(slot);  // Raw stable 3D49 bytes
   String st = "t" + String(slot), sv = "v" + String(slot), sp = "p" + String(slot);
   String ss = "s" + String(slot), sd = "d" + String(slot), sl = "l" + String(slot);
+  String sh = "h" + String(slot);
   String sc = "c" + String(slot);
   if (used && addr[0]) {
     p.putString(sa.c_str(), addr);
@@ -783,11 +863,16 @@ static void s3xyRegistrySaveSlot(uint8_t slot) {
     p.putUChar(ss.c_str(), singleAction);
     p.putUChar(sd.c_str(), doubleAction);
     p.putUChar(sl.c_str(), longAction);
+    if (protocol == S3XY_PROTO_HID_REMOTE) {
+      p.putBytes(sh.c_str(), hidActions, sizeof(hidActions));
+    } else {
+      p.remove(sh.c_str());
+    }
     p.putBool(sc.c_str(), autoConnect);
   } else {
     p.remove(sa.c_str()); p.remove(sn.c_str()); p.remove(si.c_str()); p.remove(sb.c_str());
     p.remove(st.c_str()); p.remove(sv.c_str()); p.remove(sp.c_str());
-    p.remove(ss.c_str()); p.remove(sd.c_str()); p.remove(sl.c_str()); p.remove(sc.c_str());
+    p.remove(ss.c_str()); p.remove(sd.c_str()); p.remove(sl.c_str()); p.remove(sh.c_str()); p.remove(sc.c_str());
   }
   p.end();
 
@@ -826,11 +911,35 @@ static void s3xyRegistryRename(uint8_t slot, const String &name) {
 
 static bool s3xyRegistrySetAction(uint8_t slot, const String &gesture, uint8_t action) {
   bool validGesture = true;
+  uint8_t hidKey = 0, hidGest = 0;
+  const bool isHidComposite = s3xyParseHidGestureKey(gesture, hidKey, hidGest);
   portENTER_CRITICAL(&s3xyMux);
-  if (gesture == "single") s3xyDevices[slot].singleAction = action;
-  else if (gesture == "double") s3xyDevices[slot].doubleAction = action;
-  else if (gesture == "long") s3xyDevices[slot].longAction = action;
-  else validGesture = false;
+  if (isHidComposite) {
+    s3xyDevices[slot].hidActions[hidKey][hidGest] = action;
+    if (hidGest == BLE_HID_GESTURE_SINGLE) {
+      if (hidKey == BLE_HID_KEY_LEFT) s3xyDevices[slot].singleAction = action;
+      else if (hidKey == BLE_HID_KEY_RIGHT) s3xyDevices[slot].doubleAction = action;
+      else if (hidKey == BLE_HID_KEY_OK) s3xyDevices[slot].longAction = action;
+    }
+    s3xySyncHidTrackerMasksLocked(slot);
+  } else if (gesture == "single") {
+    s3xyDevices[slot].singleAction = action;
+    if (s3xyDevices[slot].protocol == S3XY_PROTO_HID_REMOTE) {
+      s3xyDevices[slot].hidActions[BLE_HID_KEY_LEFT][BLE_HID_GESTURE_SINGLE] = action;
+    }
+  } else if (gesture == "double") {
+    s3xyDevices[slot].doubleAction = action;
+    if (s3xyDevices[slot].protocol == S3XY_PROTO_HID_REMOTE) {
+      s3xyDevices[slot].hidActions[BLE_HID_KEY_RIGHT][BLE_HID_GESTURE_SINGLE] = action;
+    }
+  } else if (gesture == "long") {
+    s3xyDevices[slot].longAction = action;
+    if (s3xyDevices[slot].protocol == S3XY_PROTO_HID_REMOTE) {
+      s3xyDevices[slot].hidActions[BLE_HID_KEY_OK][BLE_HID_GESTURE_SINGLE] = action;
+    }
+  } else {
+    validGesture = false;
+  }
   portEXIT_CRITICAL(&s3xyMux);
   if (!validGesture) return false;
   s3xyRegistrySaveSlot(slot);
@@ -899,6 +1008,9 @@ static void s3xyRegistryClearSlotRuntime(uint8_t slot, bool keepClient = true) {
   s3xyDevices[slot].addressTypeKnown = false;
   s3xyDevices[slot].protocol = S3XY_PROTO_BUTTON;
   s3xyDevices[slot].hidKeyMask = 0;
+  memset(s3xyDevices[slot].hidActions, 0, sizeof(s3xyDevices[slot].hidActions));
+  s3xyDevices[slot].hidTracker.reset();
+  s3xyDevices[slot].hidTracker.setEnabledMasks(0, 0);
   s3xyDevices[slot].singleAction = S3XY_ACTION_NONE;
   s3xyDevices[slot].doubleAction = S3XY_ACTION_NONE;
   s3xyDevices[slot].longAction = S3XY_ACTION_NONE;
@@ -918,6 +1030,7 @@ static void s3xyRegistryClearSlotRuntime(uint8_t slot, bool keepClient = true) {
   s3xyDevices[slot].lastNotifyMs = 0;
   s3xyDevices[slot].lastNotifyLen = 0;
   memset(s3xyDevices[slot].lastNotify, 0, sizeof(s3xyDevices[slot].lastNotify));
+  s3xyDevices[slot].lastHidGesture[0] = '\0';
   s3xyDevices[slot].lastError[0] = '\0';
   s3xyDevices[slot].idHex[0] = '\0';
   memset(s3xyDevices[slot].peerId, 0, sizeof(s3xyDevices[slot].peerId));
@@ -960,6 +1073,7 @@ static void s3xyAutoLoadConfig() {
       String sb = "b" + String(i);
       String st = "t" + String(i), sv = "v" + String(i), sp = "p" + String(i);
       String ss = "s" + String(i), sd = "d" + String(i), sl = "l" + String(i);
+      String sh = "h" + String(i);
       String sc = "c" + String(i);
       String addr = p.getString(sa.c_str(), "");
       if (!addr.length()) continue;
@@ -993,6 +1107,25 @@ static void s3xyAutoLoadConfig() {
       const uint8_t s = p.getUChar(ss.c_str(), S3XY_ACTION_NONE);
       const uint8_t d = p.getUChar(sd.c_str(), S3XY_ACTION_NONE);
       const uint8_t l = p.getUChar(sl.c_str(), S3XY_ACTION_NONE);
+      uint8_t hidActions[BLE_HID_KEY_COUNT][BLE_HID_GESTURE_COUNT] = {};
+      bool hasHidBlob = false;
+      if (proto == S3XY_PROTO_HID_REMOTE) {
+        const size_t hLen = p.getBytesLength(sh.c_str());
+        if (hLen == sizeof(hidActions)) {
+          hasHidBlob = (p.getBytes(sh.c_str(), hidActions, sizeof(hidActions)) == sizeof(hidActions));
+        } else if (hLen == 9u) {
+          uint8_t legacyHid[3][3] = {};
+          if (p.getBytes(sh.c_str(), legacyHid, sizeof(legacyHid)) == sizeof(legacyHid)) {
+            memcpy(hidActions, legacyHid, sizeof(legacyHid));
+            hasHidBlob = true;
+          }
+        }
+        if (!hasHidBlob) {
+          hidActions[BLE_HID_KEY_LEFT][BLE_HID_GESTURE_SINGLE] = s;
+          hidActions[BLE_HID_KEY_RIGHT][BLE_HID_GESTURE_SINGLE] = d;
+          hidActions[BLE_HID_KEY_OK][BLE_HID_GESTURE_SINGLE] = l;
+        }
+      }
       const bool c = p.getBool(sc.c_str(), true);
       portENTER_CRITICAL(&s3xyMux);
       s3xyDevices[i].used = true;
@@ -1010,6 +1143,9 @@ static void s3xyAutoLoadConfig() {
       s3xyDevices[i].addressTypeKnown = addressTypeKnown;
       s3xyDevices[i].protocol = (proto == S3XY_PROTO_HID_REMOTE) ? S3XY_PROTO_HID_REMOTE : S3XY_PROTO_BUTTON;
       s3xyDevices[i].hidKeyMask = 0;
+      memcpy(s3xyDevices[i].hidActions, hidActions, sizeof(hidActions));
+      s3xyDevices[i].hidTracker.reset();
+      s3xySyncHidTrackerMasksLocked(i);
       s3xyDevices[i].singleAction = s;
       s3xyDevices[i].doubleAction = d;
       s3xyDevices[i].longAction = l;
@@ -1263,6 +1399,9 @@ static void s3xyRunMappedAction(uint8_t slot, uint8_t action, const char *gestur
   else if (action == S3XY_ACTION_RIGHT_BLINKER) s3xyRightBlinkerActionPending++;
   else if (action == S3XY_ACTION_AP_RIGHT_LANE_CHANGE) s3xyApRightLaneChangePending++;
   else if (action == S3XY_ACTION_AP_LEFT_LANE_CHANGE) s3xyApLeftLaneChangePending++;
+  else if (action == S3XY_ACTION_CRUISE_SPEED_UP) s3xyCruiseSpeedUpPending++;
+  else if (action == S3XY_ACTION_CRUISE_SPEED_DOWN) s3xyCruiseSpeedDownPending++;
+  else if (action == S3XY_ACTION_AP_SYNC_SPEED_LIMIT) s3xyApSyncSpeedLimitPending++;
   portEXIT_CRITICAL(&s3xyMux);
 #if S3XY_DIAGNOSTICS_ENABLED
   String d = String(gesture ? gesture : "gesture") + " -> " + s3xyActionLabel(action);
@@ -1300,31 +1439,39 @@ static void s3xyNotifyCallbackForSlot(uint8_t slot, BLERemoteCharacteristic *chr
     const char *gesture = nullptr;
     int16_t rssi = -127;
     BleHidRemoteEventPure ev = {};
+    BleHidGestureEventPure gev = {};
 
     portENTER_CRITICAL(&s3xyMux);
     S3xyDeviceSlot &d = s3xyDevices[slot];
-    ev = bleHidParseRemoteEventPure(data, len, d.hidKeyMask);
+    const uint16_t prevMask = d.hidKeyMask;
+    ev = bleHidParseRemoteEventPure(data, len, prevMask);
     if (ev.parsed) {
+      const uint32_t nowMs = millis();
       d.hidKeyMask = ev.currentMask;
       d.notifyCount++;
-      d.lastNotifyMs = millis();
+      d.lastNotifyMs = nowMs;
       d.lastNotifyLen = n;
       if (n) memcpy(d.lastNotify, data, n);
-      if (ev.risingMask == BLE_HID_KEY_BIT_LEFT) {
-        d.singleCount++;
-        action = d.singleAction;
-        gesture = "hid_left";
-      } else if (ev.risingMask == BLE_HID_KEY_BIT_RIGHT) {
-        d.doubleCount++;
-        action = d.doubleAction;
-        gesture = "hid_right";
-      } else if (ev.risingMask == BLE_HID_KEY_BIT_OK) {
-        d.longCount++;
-        action = d.longAction;
-        gesture = "hid_ok";
+      gev = d.hidTracker.onReport(ev.currentMask, nowMs, prevMask, ev.ambiguous);
+      if (gev.fired) {
+        if (gev.gesture == BLE_HID_GESTURE_SINGLE) d.singleCount++;
+        else if (gev.gesture == BLE_HID_GESTURE_DOUBLE) d.doubleCount++;
+        else if (gev.gesture == BLE_HID_GESTURE_LONG) d.longCount++;
+        action = d.hidActions[gev.keyIndex][gev.gesture];
+        gesture = s3xyHidGestureLabel(gev.keyIndex, gev.gesture);
+        strncpy(d.lastHidGesture, gesture, sizeof(d.lastHidGesture) - 1);
+        d.lastHidGesture[sizeof(d.lastHidGesture) - 1] = '\0';
+      } else if (ev.ambiguous) {
+        strncpy(d.lastHidGesture, "ambiguous", sizeof(d.lastHidGesture) - 1);
+        d.lastHidGesture[sizeof(d.lastHidGesture) - 1] = '\0';
       }
     } else if (len <= 8) {
       d.unparsedCount++;
+      d.lastNotifyMs = millis();
+      d.lastNotifyLen = n;
+      if (n) memcpy(d.lastNotify, data, n);
+      strncpy(d.lastHidGesture, "unparsed", sizeof(d.lastHidGesture) - 1);
+      d.lastHidGesture[sizeof(d.lastHidGesture) - 1] = '\0';
     }
     rssi = d.rssi;
     portEXIT_CRITICAL(&s3xyMux);
@@ -1668,8 +1815,10 @@ static bool s3xyMapperInit() {
   }
   scan->setAdvertisedDeviceCallbacks(&s3xyAdvertisedCallbacks);
   scan->setActiveScan(true);
-  scan->setInterval(100);
-  scan->setWindow(80);
+  // Keep BLE scan duty cycle at 25% (40ms/160ms) so the shared 2.4GHz radio
+  // can still transmit Wi-Fi SoftAP beacons while BLE auto-reconnect scans.
+  scan->setInterval(160);
+  scan->setWindow(40);
 
   // s3xyBleInitialized is set by the caller immediately after this returns.
   // Temporarily make the bond query legal so boot diagnostics reflect the real store.
@@ -1724,6 +1873,7 @@ static void s3xyResetLinkRuntime(uint8_t slot, uint8_t stateAfter) {
     s3xyDevices[slot].subscribed = false;
     s3xyDevices[slot].secureOk = false;
     s3xyDevices[slot].hidKeyMask = 0;
+    s3xyDevices[slot].hidTracker.reset();
     s3xyDevices[slot].notifyChar = nullptr;
     s3xyDevices[slot].idChar = nullptr;
     s3xyDevices[slot].rssi = -127;
@@ -2304,18 +2454,33 @@ static bool s3xyConnectHidService(uint8_t slot, BLEClient *client, BLERemoteServ
   S3xyDeviceSlot &d = s3xyDevices[slot];
   d.protocol = S3XY_PROTO_HID_REMOTE;
   d.hidKeyMask = 0;
+  d.hidTracker.reset();
   d.subscribed = true;
   d.notifyChar = firstSubscribed;
   d.idChar = nullptr;
   if (strncmp(d.name, "S3XY Button ", 12) == 0) {
     snprintf(d.name, sizeof(d.name), "Mi Remote %02u", (unsigned)(slot + 1));
   }
-  if (d.singleAction == S3XY_ACTION_NONE &&
+  bool anyHidAction = false;
+  for (uint8_t k = 0; k < BLE_HID_KEY_COUNT; ++k) {
+    for (uint8_t g = 0; g < BLE_HID_GESTURE_COUNT; ++g) {
+      if (d.hidActions[k][g] != S3XY_ACTION_NONE) anyHidAction = true;
+    }
+  }
+  if (!anyHidAction &&
+      d.singleAction == S3XY_ACTION_NONE &&
       d.doubleAction == S3XY_ACTION_NONE &&
       d.longAction == S3XY_ACTION_NONE) {
     d.singleAction = S3XY_ACTION_LEFT_BLINKER;
     d.doubleAction = S3XY_ACTION_RIGHT_BLINKER;
+    d.hidActions[BLE_HID_KEY_LEFT][BLE_HID_GESTURE_SINGLE] = S3XY_ACTION_LEFT_BLINKER;
+    d.hidActions[BLE_HID_KEY_RIGHT][BLE_HID_GESTURE_SINGLE] = S3XY_ACTION_RIGHT_BLINKER;
+  } else if (!anyHidAction) {
+    d.hidActions[BLE_HID_KEY_LEFT][BLE_HID_GESTURE_SINGLE] = d.singleAction;
+    d.hidActions[BLE_HID_KEY_RIGHT][BLE_HID_GESTURE_SINGLE] = d.doubleAction;
+    d.hidActions[BLE_HID_KEY_OK][BLE_HID_GESTURE_SINGLE] = d.longAction;
   }
+  s3xySyncHidTrackerMasksLocked(slot);
   portEXIT_CRITICAL(&s3xyMux);
 
   s3xyLogPush(S3XY_LOG_GATT, "subscribed HID 2A4D notify", nullptr, 0, rssi, (int8_t)slot);
@@ -2366,6 +2531,10 @@ static bool s3xyConnectSlot(uint8_t slot) {
     hidCandidate = s3xyTarget->isAdvertisingService(BLEUUID(BLE_HID_SERVICE_UUID16));
     if (!hidCandidate && s3xyTarget->haveAppearance() &&
         bleHidAppearanceMatchesRemotePure(s3xyTarget->getAppearance())) {
+      hidCandidate = true;
+    }
+    if (!hidCandidate && s3xyTarget->haveName() &&
+        bleHidNameMatchesXiaomiRemotePure(s3xyTarget->getName().c_str())) {
       hidCandidate = true;
     }
   }
@@ -2663,6 +2832,9 @@ static bool s3xyPairAddress(const char *address) {
   s3xyDevices[slot].addressTypeKnown = false;
   s3xyDevices[slot].protocol = S3XY_PROTO_BUTTON;
   s3xyDevices[slot].hidKeyMask = 0;
+  memset(s3xyDevices[slot].hidActions, 0, sizeof(s3xyDevices[slot].hidActions));
+  s3xyDevices[slot].hidTracker.reset();
+  s3xyDevices[slot].hidTracker.setEnabledMasks(0, 0);
   s3xyDevices[slot].idHex[0] = '\0';
   memset(s3xyDevices[slot].peerId, 0, sizeof(s3xyDevices[slot].peerId));
   s3xyDevices[slot].peerIdLen = 0;
@@ -3345,12 +3517,45 @@ static void s3xyMapperTask(void *arg) {
       }
     }
 
+    // Drive HID gesture timers (long-press hold & single-click wait expiration).
+    {
+      const uint32_t nowHidMs = millis();
+      for (uint8_t slot = 0; slot < S3XY_MAX_DEVICES; ++slot) {
+        uint8_t action = S3XY_ACTION_NONE;
+        const char *gesture = nullptr;
+        portENTER_CRITICAL(&s3xyMux);
+        S3xyDeviceSlot &d = s3xyDevices[slot];
+        if (d.used && d.connected && d.protocol == S3XY_PROTO_HID_REMOTE) {
+          BleHidGestureEventPure gev = d.hidTracker.tick(nowHidMs);
+          if (gev.fired) {
+            if (gev.gesture == BLE_HID_GESTURE_SINGLE) d.singleCount++;
+            else if (gev.gesture == BLE_HID_GESTURE_DOUBLE) d.doubleCount++;
+            else if (gev.gesture == BLE_HID_GESTURE_LONG) d.longCount++;
+            action = d.hidActions[gev.keyIndex][gev.gesture];
+            gesture = s3xyHidGestureLabel(gev.keyIndex, gev.gesture);
+            strncpy(d.lastHidGesture, gesture, sizeof(d.lastHidGesture) - 1);
+            d.lastHidGesture[sizeof(d.lastHidGesture) - 1] = '\0';
+          }
+        }
+        portEXIT_CRITICAL(&s3xyMux);
+        if (gesture) {
+          s3xyRunMappedAction(slot, action, gesture);
+#if S3XY_DIAGNOSTICS_ENABLED
+          String detail = String("HID ") + gesture;
+          s3xyLogPush(S3XY_LOG_NOTIFY, detail.c_str(), nullptr, 0, -127, (int8_t)slot);
+#endif
+        }
+      }
+    }
+
     bool runAction = false, runAccel = false, runPerformance = false, runResearchCapture = false, runResearchReset = false;
     bool runTlsscToggle = false, runAutoBlinkerToggle = false;
     bool runPreheatToggle = false;
     bool runFsd = false, runFsdVisual = false;
     bool runLeftBlinker = false, runRightBlinker = false;
     bool runApRightLaneChange = false, runApLeftLaneChange = false;
+    bool runCruiseSpeedUp = false, runCruiseSpeedDown = false;
+    bool runApSyncSpeedLimit = false;
     uint8_t researchCaptureLabelSlot = RESEARCH_CAPTURE_LABEL_NONE;
     portENTER_CRITICAL(&s3xyMux);
     if (s3xyActionPending > 0) { s3xyActionPending--; runAction = true; }
@@ -3377,6 +3582,9 @@ static void s3xyMapperTask(void *arg) {
     if (s3xyRightBlinkerActionPending > 0) { s3xyRightBlinkerActionPending--; runRightBlinker = true; }
     if (s3xyApRightLaneChangePending > 0) { s3xyApRightLaneChangePending--; runApRightLaneChange = true; }
     if (s3xyApLeftLaneChangePending > 0) { s3xyApLeftLaneChangePending--; runApLeftLaneChange = true; }
+    if (s3xyCruiseSpeedUpPending > 0) { s3xyCruiseSpeedUpPending--; runCruiseSpeedUp = true; }
+    if (s3xyCruiseSpeedDownPending > 0) { s3xyCruiseSpeedDownPending--; runCruiseSpeedDown = true; }
+    if (s3xyApSyncSpeedLimitPending > 0) { s3xyApSyncSpeedLimitPending--; runApSyncSpeedLimit = true; }
     portEXIT_CRITICAL(&s3xyMux);
     if (runAction) handleS3xySingleAction();
     if (runAccel) requestPedalMapToggleFromButton();
@@ -3392,6 +3600,9 @@ static void s3xyMapperTask(void *arg) {
     if (runRightBlinker && !requestTurnSignalPulseFromButton(2)) s3xyLogPush(S3XY_LOG_INFO, "Right Blinker unavailable");
     if (runApRightLaneChange && !requestTurnSignalPulseFromButton(2, true)) s3xyLogPush(S3XY_LOG_INFO, "AP Right Lane Change unavailable");
     if (runApLeftLaneChange && !requestTurnSignalPulseFromButton(1, true)) s3xyLogPush(S3XY_LOG_INFO, "AP Left Lane Change unavailable");
+    if (runCruiseSpeedUp && !requestCruiseSpeedStepFromButton(1)) s3xyLogPush(S3XY_LOG_INFO, "Cruise Speed + unavailable");
+    if (runCruiseSpeedDown && !requestCruiseSpeedStepFromButton(-1)) s3xyLogPush(S3XY_LOG_INFO, "Cruise Speed - unavailable");
+    if (runApSyncSpeedLimit && !requestApSyncSpeedLimitFromButton()) s3xyLogPush(S3XY_LOG_INFO, "Sync Speed Limit unavailable");
     if (runResearchReset) {
       researchCaptureReset();
       s3xyLogPush(S3XY_LOG_INFO, "Research Capture Reset · DONE");
@@ -3543,17 +3754,20 @@ static String s3xyStatsToJson() {
   bool first = true;
   for (uint8_t i = 0; i < S3XY_MAX_DEVICES; i++) {
     bool used, connected, paused, deviceAutoConnect;
-    uint8_t state, singleAction, doubleAction, longAction;
+    uint8_t state, protocol, singleAction, doubleAction, longAction, lastLen;
+    uint8_t hidActions[BLE_HID_KEY_COUNT][BLE_HID_GESTURE_COUNT] = {};
+    uint8_t last[S3XY_LOG_DATA_MAX] = {};
+    uint32_t notifyCount, unparsedCount;
+    char lastHidGesture[32] = {};
     int16_t rssi;
     char addr[24], name[28];
 #if S3XY_DIAGNOSTICS_ENABLED
     bool subscribed, secure, addressTypeKnown, identityPersistVerified;
-    uint8_t addressType, lastLen, peerIdLen;
-    uint32_t notifyCount, unparsedCount, singleCount, doubleCount, longCount, ackCount, lastMs;
+    uint8_t addressType, peerIdLen;
+    uint32_t singleCount, doubleCount, longCount, ackCount, lastMs;
     uint32_t nextAttempt, attempts, reconnects, failures, consecutive;
     uint32_t lastDiscoverMs, lastConnectMs, lastReadyMs;
     char err[64], idHex[64], lastAutoPath[24];
-    uint8_t last[S3XY_LOG_DATA_MAX] = {};
 #endif
     portENTER_CRITICAL(&s3xyMux);
     used = s3xyDevices[i].used;
@@ -3562,10 +3776,19 @@ static String s3xyStatsToJson() {
       paused = s3xyDevices[i].manualPaused;
       deviceAutoConnect = s3xyDevices[i].autoConnect;
       state = s3xyDevices[i].state;
+      protocol = s3xyDevices[i].protocol;
       rssi = s3xyDevices[i].rssi;
       singleAction = s3xyDevices[i].singleAction;
       doubleAction = s3xyDevices[i].doubleAction;
       longAction = s3xyDevices[i].longAction;
+      memcpy(hidActions, s3xyDevices[i].hidActions, sizeof(hidActions));
+      notifyCount = s3xyDevices[i].notifyCount;
+      unparsedCount = s3xyDevices[i].unparsedCount;
+      lastLen = s3xyDevices[i].lastNotifyLen;
+      if (lastLen > S3XY_LOG_DATA_MAX) lastLen = S3XY_LOG_DATA_MAX;
+      if (lastLen) memcpy(last, s3xyDevices[i].lastNotify, lastLen);
+      strncpy(lastHidGesture, s3xyDevices[i].lastHidGesture, sizeof(lastHidGesture) - 1);
+      lastHidGesture[sizeof(lastHidGesture) - 1] = '\0';
       strncpy(addr, s3xyDevices[i].address, sizeof(addr)-1);
       addr[sizeof(addr)-1] = '\0';
       strncpy(name, s3xyDevices[i].name, sizeof(name)-1);
@@ -3577,15 +3800,11 @@ static String s3xyStatsToJson() {
       addressTypeKnown = s3xyDevices[i].addressTypeKnown;
       identityPersistVerified = s3xyDevices[i].identityPersistVerified;
       peerIdLen = s3xyDevices[i].peerIdLen;
-      notifyCount = s3xyDevices[i].notifyCount;
-      unparsedCount = s3xyDevices[i].unparsedCount;
       singleCount = s3xyDevices[i].singleCount;
       doubleCount = s3xyDevices[i].doubleCount;
       longCount = s3xyDevices[i].longCount;
       ackCount = s3xyDevices[i].handshakeAckCount;
       lastMs = s3xyDevices[i].lastNotifyMs;
-      lastLen = s3xyDevices[i].lastNotifyLen;
-      memcpy(last, s3xyDevices[i].lastNotify, lastLen);
       nextAttempt = s3xyDevices[i].nextAttemptMs;
       attempts = s3xyDevices[i].autoAttempts;
       reconnects = s3xyDevices[i].autoReconnects;
@@ -3612,6 +3831,7 @@ static String s3xyStatsToJson() {
     dw.string("name", s3xyJsonEscape(name));
     dw.string("address", s3xyJsonEscape(addr));
     dw.string("state", s3xyStateName(state));
+    dw.string("protocol", protocol == S3XY_PROTO_HID_REMOTE ? "hid" : "button");
     dw.boolean("connected", connected);
     dw.boolean("paused", paused);
     dw.boolean("autoConnect", deviceAutoConnect);
@@ -3622,22 +3842,36 @@ static String s3xyStatsToJson() {
     dw.string("singleLabel", s3xyActionLabel(singleAction));
     dw.string("doubleLabel", s3xyActionLabel(doubleAction));
     dw.string("longLabel", s3xyActionLabel(longAction));
+    if (protocol == S3XY_PROTO_HID_REMOTE) {
+      dw.beginObject("hidActions");
+      for (uint8_t k = 0; k < BLE_HID_KEY_COUNT; ++k) {
+        dw.beginObject(s3xyHidKeyName(k));
+        dw.string("single", s3xyActionCode(hidActions[k][BLE_HID_GESTURE_SINGLE]));
+        dw.string("double", s3xyActionCode(hidActions[k][BLE_HID_GESTURE_DOUBLE]));
+        dw.string("long", s3xyActionCode(hidActions[k][BLE_HID_GESTURE_LONG]));
+        dw.endObject();
+      }
+      dw.endObject();
+    }
+    {
+      char lastHex[80] = {};
+      s3xyBytesToHex(last, lastLen, lastHex, sizeof(lastHex));
+      dw.u32("notifyCount", notifyCount);
+      dw.u32("unparsedCount", unparsedCount);
+      dw.string("lastNotify", lastHex);
+      dw.string("lastHidGesture", s3xyJsonEscape(lastHidGesture));
+    }
 #if S3XY_DIAGNOSTICS_ENABLED
-    char lastHex[80] = {};
-    s3xyBytesToHex(last, lastLen, lastHex, sizeof(lastHex));
     const uint32_t retryMs = (nextAttempt && (int32_t)(nextAttempt - now) > 0) ? (nextAttempt - now) : 0;
     dw.boolean("addressTypeKnown", addressTypeKnown);
     dw.u32("addressType", addressType);
     dw.boolean("subscribed", subscribed);
     dw.boolean("secure", secure);
-    dw.u32("notifyCount", notifyCount);
-    dw.u32("unparsedCount", unparsedCount);
     dw.u32("singleCount", singleCount);
     dw.u32("doubleCount", doubleCount);
     dw.u32("longCount", longCount);
     dw.u32("handshakeAckCount", ackCount);
     dw.u32("lastNotifyMs", lastMs);
-    dw.string("lastNotify", lastHex);
     dw.string("idHex", s3xyJsonEscape(idHex));
     dw.u32("peerIdLen", peerIdLen);
     dw.boolean("identityPersistVerified", identityPersistVerified);

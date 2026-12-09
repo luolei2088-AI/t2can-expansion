@@ -509,6 +509,9 @@ static void canTaskMcp(void* arg) {
           handlePedalMap334OnCanA(rxf);
         if (partyId == LEFTSTALK_ID && rxf.can_dlc >= 3 && activeTurnSignalVariant == TURN_SIGNAL_STALK)
           handle249OnCanA(rxf.data, rxf.can_dlc);
+        if (partyId == 0x229u && rxf.can_dlc == 3 && activeProfileTsl9InputOnBodyCanA() &&
+            activeTurnSignalVariant == TURN_SIGNAL_STALK)
+          apStalkSyncObserveCanA(rxf);
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 && activeTurnSignalVariant == TURN_SIGNAL_STALKLESS)
           handle3C2OnCanA(rxf);
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 &&
@@ -532,6 +535,8 @@ static void canTaskMcp(void* arg) {
     if (activeProfileIsModelS2017()) r79TransportTick();
     continuousApService(ContApRoute::BodyA);
     tsl9InputServiceCanA();
+    cruiseSpeedServiceCanA();
+    apRightStalkSyncServiceCanA();
 
     // ── STATUS CHECK / RECOVERY (1 Hz) ──
     canTaskDiagnosticsEnterStagePure(canTaskMcpDiagnostics,

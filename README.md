@@ -217,7 +217,7 @@ Default access point:
 | Setting | Default |
 |---|---|
 | SSID | `T2CAN-****` |
-| Password | `12345678` |
+| Password | `t2can2026` |
 | Dashboard | [http://192.168.4.1](http://192.168.4.1) |
 
 SSID and password can be changed from the dashboard. Applying a Wi-Fi change restarts only the access point; CAN, BLE, and the MCU continue running.

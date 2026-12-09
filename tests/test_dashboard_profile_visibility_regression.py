@@ -31,7 +31,7 @@ assert 'body.t2-2027 .bottomnav.labHidden,body.t2-2027 .bottomnav.devicesHidden'
 assert 'body.t2-2027 .hiddenByProfile' in DASH
 
 # Empty S3XY registry remains a normal user-facing state.
-assert "if(!devs.length){line.textContent='Ready to add an S3XY Button'" in DASH
+assert "if(!devs.length){line.textContent='Ready to add a Bluetooth device'" in DASH
 assert 'No paired devices.<br>Tap + Add Device to get started.' in DASH
 assert 'Bluetooth is off.<br>Saved button settings remain preserved.' in DASH
 
